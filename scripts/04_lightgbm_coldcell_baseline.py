@@ -1,13 +1,8 @@
-# ==============================================================================
-# PAPER 1 — ULTRA-LOW-RAM (<3 GB) LIGHTGBM 5-FOLD RESUME (GDSC FP128 COLD-CELL)
-# ==============================================================================
-# - Auto-loads already-saved Folds 0 & 1 from Drive cache in 0.1s (ZERO lost work!)
-# - Uses ONE single max_bin=63 uint8 lgb.Dataset (free_raw_data=True -> ~460 MB RAM)
-#   shared across Mean + q05 + q95 (instead of 3 separate 2 GB copies!)
-# - Predicts val_cal & test in 8,192-row mini-chunks (<80 MB peak RAM)
-# - Exact SAME hyperparameters as Folds 0 & 1 -> 100% consistent 5-fold benchmark!
-# - Prints final 5-fold LightGBM table + EXACT 5-fold paired t-tests vs TabM!
-# ==============================================================================
+"""Low-memory 5-fold Cold-Cell GDSC LightGBM and LightGBM-CQR baseline.
+
+Trains L2 mean and quantile (0.05, 0.95) LightGBM models on identical GDSC
+splits using a shared max_bin=63 dataset and computes paired fold comparisons.
+"""
 
 import argparse, gc, sys, time, json, math, warnings
 from pathlib import Path
@@ -25,8 +20,8 @@ warnings.filterwarnings("ignore")
 _trapz = np.trapezoid if hasattr(np, "trapezoid") else np.trapz
 
 DATA_ROOT, BASE_OUT_ROOT = resolve_roots()
-GDSC_OUT = BASE_OUT_ROOT / "paper1_fp128_coldcell_final"
-POL_OUT  = GDSC_OUT / "final_polish_audit"
+GDSC_OUT = BASE_OUT_ROOT / "gdsc"
+POL_OUT  = BASE_OUT_ROOT / "audits"
 FOLDS    = [0, 1, 2, 3, 4]
 
 def locate_gdsc_ex_data():
@@ -35,7 +30,7 @@ def locate_gdsc_ex_data():
             Path("examples/data"),
             Path("ludrp_data/examples/data"),
             Path("ludrp_zenodo_data/examples/data"),
-            Path("TabM_DRP_Official/ludrp_zenodo_data/examples/data"),
+            
         ):
             c = root / rel
             if (c / "GDSC" / "drug_fingerprints" / "drug_name_to_demorgan_128_map.npy").exists():
@@ -118,7 +113,7 @@ def run_lgbm_resume():
         if cache_p.exists():
             with np.load(cache_p) as z:
                 p_lgb = {k: z[k] for k in z.files}
-            print(f"⚡ [LightGBM | F{fold}] Loaded from Drive cache (MSE={mean_squared_error(te_y, p_lgb['mu_t']):.4f})")
+            print(f"[cache] [LightGBM | F{fold}] Loaded from cache (MSE={mean_squared_error(te_y, p_lgb['mu_t']):.4f})")
         else:
             t0 = time.time()
             tr_cidx = np.array(sorted(set(tr_ci.tolist())), dtype=np.int64)
@@ -126,7 +121,7 @@ def run_lgbm_resume():
             sd_e = X_expr_raw[tr_cidx].std(axis=0, keepdims=True); sd_e[sd_e < 1e-6] = 1.0
             X_ef = ((X_expr_raw - mu_e) / sd_e).astype(np.float32)
 
-            # Build ONE binned uint8 LightGBM Dataset and immediately free raw float32 X_tr!
+            # Build ONE binned uint8 LightGBM Dataset and immediately free raw float32 X_tr
             X_tr = np.concatenate([X_ef[tr_ci], X_drug[tr_di]], axis=1)
             X_es = np.concatenate([X_ef[es_ci], X_drug[es_di]], axis=1)
             dtrain = lgb.Dataset(X_tr, label=tr_y, params={"max_bin": 63}, free_raw_data=True).construct()
@@ -141,7 +136,6 @@ def run_lgbm_resume():
                 seed=42 + fold, verbosity=-1,
             )
 
-            # 1. Mean model (reuses binned dtrain/dval -> <600 MB RAM!)
             b_mean = lgb.train(
                 {**common, "objective": "regression", "metric": "l2"},
                 dtrain, num_boost_round=800, valid_sets=[dval],
@@ -151,7 +145,6 @@ def run_lgbm_resume():
             mu_t = predict_chunked(b_mean, X_ef, X_drug, te_ci,  te_di)
             del b_mean; gc.collect()
 
-            # 2. Lower quantile 0.05 (reuses SAME binned dtrain/dval!)
             b_lo = lgb.train(
                 {**common, "objective": "quantile", "alpha": 0.05, "metric": "quantile"},
                 dtrain, num_boost_round=400, valid_sets=[dval],
@@ -161,7 +154,6 @@ def run_lgbm_resume():
             qlo_t = predict_chunked(b_lo, X_ef, X_drug, te_ci,  te_di)
             del b_lo; gc.collect()
 
-            # 3. Upper quantile 0.95 (reuses SAME binned dtrain/dval!)
             b_hi = lgb.train(
                 {**common, "objective": "quantile", "alpha": 0.95, "metric": "quantile"},
                 dtrain, num_boost_round=400, valid_sets=[dval],
@@ -179,7 +171,7 @@ def run_lgbm_resume():
                 train_sec=np.array([sec], dtype=np.float64),
             )
             np.savez_compressed(cache_p, **p_lgb)
-            print(f"✓ [LightGBM | F{fold}] {sec:5.1f}s | MSE={mean_squared_error(te_y, mu_t):.4f} (saved to Drive!)")
+            print(f"[ok] [LightGBM | F{fold}] {sec:5.1f}s | MSE={mean_squared_error(te_y, mu_t):.4f} (saved)")
 
         # Evaluate full metrics
         mu_c, mu_t = p_lgb["mu_c"].astype(np.float64), p_lgb["mu_t"].astype(np.float64)
@@ -242,12 +234,11 @@ def run_lgbm_resume():
               "CS_Clip_Pwr05", "CS_Clip_FDP05", "CS_Clip_Rem05", "CS_Clip_Indet05", "CS_Clip_Pwr10", "CS_Clip_FDP10"):
         print(f"  {c:16s} = {df_lgb[c].mean():.4f} ± {df_lgb[c].std():.4f}")
 
-    # Exact 5-Fold Paired t-test: TabM (standard_d2 & decoupled_joint) vs. LightGBM on identical GDSC splits!
-    gdsc_json = GDSC_OUT / "paper1_fp128_coldcell_complete_summary.json"
+    gdsc_json = GDSC_OUT / "gdsc_summary.json"
     if gdsc_json.exists():
         gdata = json.loads(gdsc_json.read_text())["records"]
         print("\n" + "="*110)
-        print("EXACT 5-FOLD PAIRED t-TEST ON GDSC FP128: TabM (Ours) vs. LightGBM (EXACT SAME 5 FOLDS!)")
+        print("EXACT 5-FOLD PAIRED t-TEST ON GDSC FP128: TabM (Ours) vs. LightGBM (paired 5-fold t-test)")
         print("="*110)
         for m in ("standard_d2", "decoupled_joint"):
             sub = pd.DataFrame([r for r in gdata if r["model"] == m]).sort_values("fold")
@@ -261,10 +252,10 @@ def run_lgbm_resume():
             parts.append(f"AIW_vs_LGBM_CQR: Δ={aiw_m.mean()-df_lgb['CQR_AIW'].mean():+.4f} (p={pv_aiw:.4f})")
             print(f"  {m:16s} | " + " | ".join(parts))
 
-    out_p = POL_OUT / "lightgbm_gdsc_5fold_summary.json"
+    out_p = POL_OUT / "lightgbm_gdsc_summary.json"
     with open(out_p, "w") as f:
         json.dump(lgb_records, f, indent=2)
-    print(f"\n✓ SAVED 5-FOLD LIGHTGBM SUMMARY TO: {out_p}")
+    print(f"\n[ok] SAVED 5-FOLD LIGHTGBM SUMMARY TO: {out_p}")
 
 def main():
     global DATA_ROOT, BASE_OUT_ROOT, GDSC_OUT, POL_OUT
@@ -274,8 +265,8 @@ def main():
     ap.add_argument("--colab", action="store_true", help="Mount Google Drive when running on Colab")
     args = ap.parse_args()
     DATA_ROOT, BASE_OUT_ROOT = resolve_roots(args.data_dir, args.out_dir, mount_colab=args.colab)
-    GDSC_OUT = BASE_OUT_ROOT / "paper1_fp128_coldcell_final"
-    POL_OUT  = GDSC_OUT / "final_polish_audit"
+    GDSC_OUT = BASE_OUT_ROOT / "gdsc"
+    POL_OUT  = BASE_OUT_ROOT / "audits"
     POL_OUT.mkdir(parents=True, exist_ok=True)
     run_lgbm_resume()
 

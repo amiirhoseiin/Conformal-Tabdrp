@@ -1,37 +1,12 @@
-# ==============================================================================
-# PAPER 1 (Conformal-TabDRP) — FINAL SUBMISSION-GRADE 5-FOLD COLD-CELL BENCHMARK
-# ==============================================================================
-# 100% Feature & Protocol Parity with Iversen, Renard & Baum (Bioinformatics Advances, 2026):
-#   - 2,089 PaccMann STRING-diffusion genes (arcsinh + train-cell-only z-scoring per fold)
-#   - 128-bit Morgan fingerprints (D_in = 2,217)
-#   - Official 5-fold Leave-Cell-Line-Out (Cold-Cell) GDSC (924 cells x 367 drugs = 292,165 pairs)
-#   - Official fold-specific z-normalized log IC50 (ZERO re-standardization on Y)
-#   - Bulletproof self-verifying COSMIC-ID -> Cell-Name mapper (immune to 'Unnamed: 0' bug!)
-#
-# Unified 5-fold Cold-Cell GDSC pipeline reproducing Tables 1A, 2, 3, 4A, and 5:
-#   TABLE 1 — Exact FP128 Accuracy & UQ vs. Iversen et al. (2026) Tables 1-2:
-#     (a) FaithfulTabM-DRP   (Stirn et al., AISTATS 2023 Eq.5: stop-grad ensemble mean;
-#                             ZERO gradient interference, ZERO epistemic double-counting)
-#     (b) DecoupledTabMLite  (Joint ExactHeteroscedasticNLL, Gaussian Mixture Law of Total Var)
-#     (c) StandardTabM (d=2) (Coupled per-head variance — direct Pareto trade-off on Cold-Cell)
-#     (d) QuantileTabM (CQR) (Romano et al., NeurIPS 2019 pinball loss at tau=0.05, 0.50, 0.95)
-#   TABLE 2 — External 90% Conformal Interval Benchmark (7 Methods, cell-disjoint val_es/val_cal):
-#     Raw Gaussian | Split CP (Papadopoulos 2002) | Studentized CP (Lei et al., JASA 2018) |
-#     CQR (Romano et al., NeurIPS 2019) | Cell-Weighted CDF-Pooling CP (Dunn et al., JASA 2022) |
-#     Hierarchical Repeated Subsampling CP (Dunn et al., JASA 2022) | Decile-Mondrian CP (Ours)
-#   TABLE 3 — External Conformal Selection (Global q20 & Per-Drug q20(d), q=5% & 10%):
-#     Sheridan (2015) | CS-Clip (Bai et al., JCIM 2025) | CS-UQ Raw | CS-SoftFl_q50 (Ours)
-#     + Three-Zone Screening & Removal (FDR<=q & FOR<=q) + Drug Diversity (UniqueDrugs, Top10%)
-#   TABLE 4 (Panel A) — 5-Fold Cold-Cell Synthetic OOD Stress-Tests:
-#     LUDRP Signed-Offset (mu=0.20, 0.50) | Non-Normal Laplace & Uniform | DrugFlip25 ({0,1} shift)
-#     + Canonical Law of Total Variance (sigma_tot) vs. aleatoric-only ablation (sigma_alea)
-#   TABLE 5 — Zero-Retraining 5-Fold Cold-Cell Biological & Preclinical Validation:
-#     Cleaned pharmacology mechanism stratification (341 Targeted vs 23 Cytotoxic Chemo: pair & drug
-#     level + Cliff's delta), Controlled OLS M3 (controlling for log N_train), Hematopoietic vs Solid
-#     tissue uncertainty/coverage audit, and Active Learning error enrichment across all 5 folds.
-# ==============================================================================
+"""5-fold Cold-Cell GDSC benchmark for Conformal-TabDRP.
 
-import os, gc, re, sys, time, json, math, random, inspect, zipfile, warnings, urllib.request
+Trains TabM-DRP, Decoupled-TabM, Faithful-TabM, and Quantile-TabM on the
+5-fold leave-cell-line-out GDSC benchmark (2,089 genes + 128-bit Morgan FP)
+and evaluates conformal intervals, three-zone selection, synthetic OOD shifts,
+and drug/lineage uncertainty audits.
+"""
+
+import gc, re, sys, time, json, math, random, inspect, zipfile, warnings, urllib.request
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -56,11 +31,8 @@ except ImportError as exc:
 _trapz = np.trapezoid if hasattr(np, "trapezoid") else np.trapz
 DEVICE = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
-# ------------------------------------------------------------------------------
-# 0. Paths & Frozen Hyperparameters
-# ------------------------------------------------------------------------------
 DATA_ROOT, BASE_OUT_ROOT = resolve_roots()
-OUT_DIR   = BASE_OUT_ROOT / "paper1_fp128_coldcell_final"
+OUT_DIR   = BASE_OUT_ROOT / "gdsc"
 CACHE_DIR = OUT_DIR / "pred_cache"
 CKPT_DIR  = OUT_DIR / "model_ckpts"
 
@@ -72,20 +44,13 @@ def _find_extracted_under(root: Path):
     return None
 
 def locate_examples_data():
-    """
-    Self-healing LUDRP data locator:
-      1) Checks fast known Drive & local /content paths
-      2) Searches MyDrive & Shareddrives for already-extracted files
-      3) If LUDRP_input_data.zip exists anywhere on Drive, extracts it to local SSD (/content/ludrp_data)
-      4) If running on a fresh Google account without Drive files, downloads official LUDRP_input_data.zip
-         directly from Zenodo (DOI 10.5281/zenodo.19219090 -> record 21875353) and extracts to /content/ludrp_data!
-    """
+    """Locate or download the GDSC 5-fold Cold-Cell dataset."""
     local_root = DATA_ROOT / "ludrp_data"
     candidates = [
         DATA_ROOT / "examples" / "data",
         local_root / "examples" / "data",
-        DATA_ROOT / "ludrp_zenodo_data" / "examples" / "data",
-        DATA_ROOT / "TabM_DRP_Official" / "ludrp_zenodo_data" / "examples" / "data",
+        DATA_ROOT / "zenodo_baselines" / "examples" / "data",
+        
     ]
     for c in candidates:
         if (c / "GDSC" / "Cell_line_RMA_proc_basalExp.txt").exists():
@@ -97,7 +62,6 @@ def locate_examples_data():
         if hit is not None:
             return hit
 
-    # Stage 3: Look for an unextracted LUDRP_input_data.zip
     zip_found = None
     for root in search_roots(DATA_ROOT):
         if not root.exists():
@@ -107,11 +71,10 @@ def locate_examples_data():
             zip_found = hits[0]
             break
 
-    # Stage 4: Auto-download official LUDRP_input_data.zip from Zenodo if not found on Drive
     local_root.mkdir(parents=True, exist_ok=True)
     if zip_found is None:
         zip_found = local_root / "LUDRP_input_data.zip"
-        print("ℹ LUDRP data not found on mounted Drive — auto-downloading official LUDRP_input_data.zip from Zenodo...")
+        print("[info] LUDRP data not found on mounted Drive — auto-downloading official LUDRP_input_data.zip from Zenodo...")
         urls = [
             "https://zenodo.org/records/21875353/files/LUDRP_input_data.zip?download=1",
             "https://zenodo.org/records/19219091/files/LUDRP_input_data.zip?download=1",
@@ -124,12 +87,11 @@ def locate_examples_data():
                 urllib.request.urlretrieve(url, zip_found)
                 if zipfile.is_zipfile(zip_found) and zip_found.stat().st_size > 10_000_000:
                     downloaded = True
-                    print(f"  ✓ Downloaded {zip_found.stat().st_size / 1e6:.1f} MB cleanly!")
+                    print(f"  [ok] Downloaded {zip_found.stat().st_size / 1e6:.1f} MB cleanly!")
                     break
             except Exception as e:
-                print(f"  ⚠ Download attempt failed: {e}")
+                print(f"  [warn] Download attempt failed: {e}")
         if not downloaded:
-            # Dynamic Zenodo API lookup for DOI 10.5281/zenodo.19219090
             try:
                 with urllib.request.urlopen("https://zenodo.org/api/records/19219090", timeout=30) as resp:
                     meta = json.loads(resp.read().decode("utf-8"))
@@ -142,7 +104,7 @@ def locate_examples_data():
                             downloaded = True
                             break
             except Exception as e:
-                print(f"  ⚠ Zenodo API fallback failed: {e}")
+                print(f"  [warn] Zenodo API fallback failed: {e}")
         if not downloaded:
             top_ls = [p.name for p in DATA_ROOT.iterdir()] if DATA_ROOT.exists() else ["<data-dir missing>"]
             raise FileNotFoundError(
@@ -150,7 +112,7 @@ def locate_examples_data():
                 f"Download from Zenodo (DOI 10.5281/zenodo.19219090). Found: {top_ls[:20]}"
             )
 
-    print(f"ℹ Extracting {zip_found} -> {local_root} (fast local SSD)...")
+    print(f"[info] Extracting {zip_found} -> {local_root} (fast local SSD)...")
     with zipfile.ZipFile(zip_found, "r") as zf:
         zf.extractall(local_root)
 
@@ -160,7 +122,7 @@ def locate_examples_data():
     return hit
 
 FOLDS            = [0, 1, 2, 3, 4]
-FP_BITS          = 128          # Exact Iversen et al. (2026) parity: 2,089 + 128 = 2,217
+FP_BITS          = 128
 D_BLOCK          = 192
 N_BLOCKS         = 3
 K_ENSEMBLE       = 8
@@ -176,12 +138,12 @@ MAX_LV           = 4.0
 BATCH_SIZE       = 512
 EVAL_BATCH_SIZE  = 4096
 MAX_EPOCHS       = 80
-MIN_EPOCHS       = 12           # Prevents premature noisy stopping on 37 validation cells
+MIN_EPOCHS       = 12
 PATIENCE         = 15
 GRAD_CLIP        = 1.0
-ES_CELL_FRAC     = 0.50         # Cell-disjoint 50/50 split of official val (~37 ES / ~37 Cal cells)
+ES_CELL_FRAC     = 0.50
 SEED_BASE        = 42
-USE_ARCSINH      = True         # Matches Iversen et al. (2026) Sec. 2.1 preprocessing
+USE_ARCSINH      = True
 
 def seed_everything(seed=42):
     random.seed(seed)
@@ -200,9 +162,6 @@ def clean_cosmic_id(val) -> str:
     m = re.match(r"^(\d+)(?:\.0+)?$", s)
     return m.group(1) if m else ""
 
-# ------------------------------------------------------------------------------
-# 1. Bulletproof Official LUDRP Data Loader (924/924 cells, 367/367 drugs)
-# ------------------------------------------------------------------------------
 def load_fold_dict(splits_dir: Path, fold_idx: int):
     p = splits_dir / f"drug_response_matrices_cell_lines_cold_start_z_norm_fold{fold_idx}.npy"
     if not p.exists():
@@ -219,7 +178,7 @@ def get_val_df(fd: dict):
         return fd["val"]
     raise KeyError(f"Expected 'validation' or 'val' in fold dict; got {list(fd.keys())}")
 
-def load_gene_expression_bulletproof(ex_data: Path, ref_cells: list):
+def load_gene_expression(ex_data: Path, ref_cells: list):
     gdsc_dir = ex_data / "GDSC"
     tag = "arcsinh" if USE_ARCSINH else "raw"
     aligned_cache = OUT_DIR / f"X_expr_aligned_924_{tag}.npz"
@@ -228,10 +187,10 @@ def load_gene_expression_bulletproof(ex_data: Path, ref_cells: list):
             if list(z["cells"]) == ref_cells:
                 X_out = z["X_expr"].astype(np.float32)
                 genes = list(z["genes"])
-                print(f"⚡ Loaded cached aligned gene expression ({tag}): {X_out.shape}")
+                print(f"[cache] Loaded cached aligned gene expression ({tag}): {X_out.shape}")
                 return X_out, genes
 
-    print(f"ℹ Parsing official GDSC/Cell_line_RMA_proc_basalExp.txt + Cell_Lines_Details.csv (arcsinh={USE_ARCSINH})...")
+    print(f"[info] Parsing official GDSC/Cell_line_RMA_proc_basalExp.txt + Cell_Lines_Details.csv (arcsinh={USE_ARCSINH})...")
     t0 = time.time()
     gene_path = ex_data / "gene_list_paccmann_network_prop.txt"
     if not gene_path.exists():
@@ -254,7 +213,7 @@ def load_gene_expression_bulletproof(ex_data: Path, ref_cells: list):
     rma = rma[data_cols].T.astype(np.float32)
     rma_cids = set(col_to_cid.values())
 
-    # Self-verifying column selection in Cell_Lines_Details (immune to 'Unnamed: 0'!)
+    # Self-verifying column selection in Cell_Lines_Details (immune to 'Unnamed: 0')
     ref_norm_set = {norm_cell_name(c) for c in ref_cells}
     best_cfg = None
     for det_name in ("Cell_Lines_Details.csv", "Cell_Lines_Details_with_origin_information.csv"):
@@ -277,7 +236,7 @@ def load_gene_expression_bulletproof(ex_data: Path, ref_cells: list):
 
     assert best_cfg is not None, "Could not locate Cell_Lines_Details.csv!"
     _, det_name, det, id_col, name_col, i_hit, n_hit = best_cfg
-    print(f"  ✓ Auto-verified mapper ({det_name}): id_col='{id_col}' ({i_hit} COSMIC hits) -> name_col='{name_col}' ({n_hit} cell hits)")
+    print(f"  [ok] Auto-verified mapper ({det_name}): id_col='{id_col}' ({i_hit} COSMIC hits) -> name_col='{name_col}' ({n_hit} cell hits)")
 
     cosmic_to_name = {}
     for _, r in det[[id_col, name_col]].dropna().iterrows():
@@ -313,13 +272,13 @@ def load_gene_expression_bulletproof(ex_data: Path, ref_cells: list):
         for i, c in enumerate(ref_cells):
             if c in miss_set:
                 X_out[i] = col_mean
-        print(f"  ⚠ Imputed {len(missing_cells)} unmapped cells with global gene mean")
+        print(f"  [warn] Imputed {len(missing_cells)} unmapped cells with global gene mean")
 
     if USE_ARCSINH:
         X_out = np.arcsinh(X_out).astype(np.float32)
 
     np.savez_compressed(aligned_cache, X_expr=X_out, cells=np.array(ref_cells), genes=np.array(ordered_genes))
-    print(f"✓ Gene expression aligned & cached in {time.time()-t0:.1f}s | Matched={matched}/{len(ref_cells)} | Shape={X_out.shape}")
+    print(f"[ok] Gene expression aligned & cached in {time.time()-t0:.1f}s | Matched={matched}/{len(ref_cells)} | Shape={X_out.shape}")
     return X_out, ordered_genes
 
 def load_drug_fingerprints(ex_data: Path, ref_drugs: list, fp_bits: int = 128):
@@ -338,7 +297,7 @@ def load_drug_fingerprints(ex_data: Path, ref_drugs: list, fp_bits: int = 128):
             X_drug_all[j] = fp_dict_lower[dname.strip().lower()]
             matched += 1
     assert matched >= int(0.95 * len(ref_drugs)), f"✗ Only matched {matched}/{len(ref_drugs)} drugs!"
-    print(f"✓ Drug fingerprints loaded: {fp_path.name} | Matched={matched}/{len(ref_drugs)} | D_drug={d_drug}")
+    print(f"[ok] Drug fingerprints loaded: {fp_path.name} | Matched={matched}/{len(ref_drugs)} | D_drug={d_drug}")
     return X_drug_all
 
 def extract_triplets(df_mat: pd.DataFrame, cell_to_idx: dict, drug_to_idx: dict):
@@ -352,9 +311,6 @@ def extract_triplets(df_mat: pd.DataFrame, cell_to_idx: dict, drug_to_idx: dict)
     y  = vals[r_local, c_local].astype(np.float32)
     return ci, di, y
 
-# ------------------------------------------------------------------------------
-# 2. Model Families (Parameter-Efficient TabM Variants + CQR Quantile Baseline)
-# ------------------------------------------------------------------------------
 def _make_tabm_backbone(d_in, d_out, k=K_ENSEMBLE, d_block=D_BLOCK, n_blocks=N_BLOCKS, dropout=BACKBONE_DROPOUT):
     make_kwargs = dict(
         n_num_features=d_in, cat_cardinalities=[], d_out=d_out,
@@ -365,11 +321,7 @@ def _make_tabm_backbone(d_in, d_out, k=K_ENSEMBLE, d_block=D_BLOCK, n_blocks=N_B
     return tabm.TabM.make(**make_kwargs)
 
 class DecoupledTabMArchitecture(nn.Module):
-    """
-    Shared architecture for both:
-      - FaithfulTabM-DRP  (Stirn et al., AISTATS 2023 Eq.5: MSE mean + stop-grad NLL on mu_bar)
-      - DecoupledTabMLite (Joint ExactHeteroscedasticNLL: K-component Gaussian Mixture)
-    """
+    """Shared TabM mean backbone with an independent raw-input variance MLP."""
     def __init__(self, d_in):
         super().__init__()
         self.tabm_mean = _make_tabm_backbone(d_in, d_out=1)
@@ -388,7 +340,7 @@ class DecoupledTabMArchitecture(nn.Module):
         return mu_k, lv
 
 class StandardTabMHet(nn.Module):
-    """Coupled per-head variance baseline: tabm.TabM.make(d_out=2, k=8)."""
+    """Coupled heteroscedastic TabM (per-member mean and log-variance)."""
     def __init__(self, d_in):
         super().__init__()
         self.net = _make_tabm_backbone(d_in, d_out=2)
@@ -398,7 +350,7 @@ class StandardTabMHet(nn.Module):
         return out[..., 0], out[..., 1]
 
 class QuantileTabM(nn.Module):
-    """Quantile TabM for CQR baseline (Romano et al., NeurIPS 2019; tau = 0.05, 0.50, 0.95)."""
+    """Quantile TabM predicting conditional (0.05, 0.50, 0.95) quantiles."""
     def __init__(self, d_in):
         super().__init__()
         self.net = _make_tabm_backbone(d_in, d_out=3)
@@ -498,9 +450,6 @@ def predict_pairs(model, model_type, X_cell_t, X_drug_t, ci_np, di_np, noise_mod
         s_tot = np.maximum(np.sqrt(s_ep**2 + s_al**2), 1e-8)
         return {"mu": mu_b, "s_epi": s_ep, "s_alea": s_al, "s_tot": s_tot}
 
-# ------------------------------------------------------------------------------
-# 3. Training Loop (Leakage-Free Cell-Disjoint val_es / val_cal + CosineLR)
-# ------------------------------------------------------------------------------
 def train_or_load_fold(model_type, fold, fpack, X_expr_raw, X_drug_t):
     cache_path = CACHE_DIR / f"{model_type}_fp{FP_BITS}_fold{fold}_preds.npz"
     ckpt_path  = CKPT_DIR  / f"{model_type}_fp{FP_BITS}_fold{fold}_best.pt"
@@ -508,7 +457,7 @@ def train_or_load_fold(model_type, fold, fpack, X_expr_raw, X_drug_t):
     if cache_path.exists():
         with np.load(cache_path) as z:
             res = {k: z[k] for k in z.files}
-        print(f"  ⚡ [{model_type:15s} | F{fold}] Loaded from cache (MSE={mean_squared_error(res['y_te'], res['mu_t']):.4f})")
+        print(f"  [cache] [{model_type:15s} | F{fold}] Loaded from cache (MSE={mean_squared_error(res['y_te'], res['mu_t']):.4f})")
         return res
 
     seed = SEED_BASE + 100 * fold
@@ -617,7 +566,6 @@ def train_or_load_fold(model_type, fold, fpack, X_expr_raw, X_drug_t):
 
     train_sec = time.time() - t0
 
-    # Save checkpoint + train-cell scaler (enables zero-retraining CTRPv2 OOD & IG later!)
     torch.save({
         "model_type": model_type, "state_dict": cpu_sd(model), "d_in": d_in, "fp_bits": FP_BITS,
         "use_arcsinh": USE_ARCSINH, "ep_mean": ep_m, "ep_var": ep_v,
@@ -654,7 +602,7 @@ def train_or_load_fold(model_type, fold, fpack, X_expr_raw, X_drug_t):
         pack["epi_t"]  = te_out["s_epi"].astype(np.float32)
         pack["alea_t"] = te_out["s_alea"].astype(np.float32)
 
-        # Evaluate 5-fold Cold-Cell OOD stress-tests while model is on GPU (takes ~3s!)
+        # Evaluate 5-fold Cold-Cell OOD stress-tests while model is on GPU (takes ~3s)
         for tag_n, nm, nl in [
             ("ludrp20", "ludrp_signed", 0.20),
             ("ludrp50", "ludrp_signed", 0.50),
@@ -671,12 +619,9 @@ def train_or_load_fold(model_type, fold, fpack, X_expr_raw, X_drug_t):
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     gc.collect()
-    print(f"  ✓ [{model_type:15s} | F{fold}] {n_params/1e6:.2f}M params | {train_sec:5.1f}s (ep_m={ep_m}, ep_v={ep_v}) | MSE={mean_squared_error(te_y, te_out['mu']):.4f}")
+    print(f"  [ok] [{model_type:15s} | F{fold}] {n_params/1e6:.2f}M params | {train_sec:5.1f}s (ep_m={ep_m}, ep_v={ep_v}) | MSE={mean_squared_error(te_y, te_out['mu']):.4f}")
     return pack
 
-# ------------------------------------------------------------------------------
-# 4. Exact UQ, Conformal Intervals (7 Methods), Conformal Selection & OOD Metrics
-# ------------------------------------------------------------------------------
 def compute_ma(ae, sigma):
     s = np.maximum(np.asarray(sigma, np.float64), 1e-8)
     z = np.asarray(ae, np.float64) / s
@@ -706,7 +651,6 @@ def compute_uq_metrics(pack):
     au_orc = float(_trapz(np.cumsum(err2[np.argsort(ae)]) / np.arange(1, n + 1), fracs))
     rskill = float((mse - auurc) / max(mse - au_orc, 1e-12))
 
-    # Active Learning error enrichment: MSE of top-10% most uncertain / random (global MSE)
     al_enrich10 = float(np.mean(err2[order[-k10:]]) / max(mse, 1e-12))
     al_enrich20 = float(np.mean(err2[order[-max(1, int(round(0.20 * n))):]]) / max(mse, 1e-12))
 
@@ -744,18 +688,13 @@ def weighted_quantile(values, weights, q):
     return float(v[min(pos, len(v) - 1)])
 
 def dunn_repeated_subsampling_q(scores, cell_ids, alpha=0.10, B=100, seed=42):
-    """
-    Dunn, Wasserman & Ramdas (JASA 2022) Hierarchical Repeated Subsampling:
-    Draws 1 observation uniformly per calibration cluster (cell line) across B=100
-    replicates, producing exact finite-sample cluster-exchangeable quantile estimates.
-    """
+    """Cluster-level subsampling quantile (median over B single-draw replicates)."""
     rng = np.random.default_rng(seed)
     by_cell = {}
     for idx, c in enumerate(cell_ids):
         by_cell.setdefault(int(c), []).append(idx)
     cell_lists = [np.array(v, dtype=np.int64) for v in by_cell.values()]
     n_cells = len(cell_lists)
-    # Empirical CDF pooling over B repeated single-draw subsamples (exact Dunn et al. Alg. 3)
     qs = []
     for _ in range(B):
         draw_idx = [arr[rng.integers(0, len(arr))] for arr in cell_lists]
@@ -786,7 +725,6 @@ def eval_conformal_intervals(pack, model_type, alpha=0.10):
         }
 
     if model_type == "cqr_quantile":
-        # Romano et al. (NeurIPS 2019) Eq. 9
         e_cal = np.maximum(pack["qlo_c"].astype(np.float64) - y_c, y_c - pack["qhi_c"].astype(np.float64))
         q_cqr = exact_q(e_cal, alpha)
         return {"CQR_Romano2019": summarize(pack["qlo_t"].astype(np.float64) - q_cqr, pack["qhi_t"].astype(np.float64) + q_cqr)}
@@ -795,34 +733,27 @@ def eval_conformal_intervals(pack, model_type, alpha=0.10):
     ae_c = np.abs(y_c - mu_c)
     r_stud = ae_c / s_c
 
-    # 1. Raw Gaussian
     z = scipy_stats.norm.ppf(1.0 - alpha / 2.0)
     out["1_RawGaussian"] = summarize(mu_t - z * s_t, mu_t + z * s_t)
 
-    # 2. Standard Split CP (Papadopoulos et al., 2002)
     q_glob = exact_q(ae_c, alpha)
     out["2_SplitCP_Global"] = summarize(mu_t - q_glob, mu_t + q_glob)
 
-    # 3. Studentized 1-bin CP (Lei et al., JASA 2018)
     q_stud = exact_q(r_stud, alpha)
     out["3_StudentizedCP_Lei2018"] = summarize(mu_t - q_stud * s_t, mu_t + q_stud * s_t)
 
-    # 4. Hierarchical Cell-Weighted CDF-Pooling CP (Dunn, Wasserman & Ramdas, JASA 2022 Sec 3.1)
     cell_counts = pd.Series(cal_ci).value_counts().to_dict()
     w_cal = np.array([1.0 / cell_counts[c] for c in cal_ci], dtype=np.float64)
     q_hier = weighted_quantile(r_stud, w_cal, 1.0 - alpha)
     out["4_CellWeightedCP_Dunn2022"] = summarize(mu_t - q_hier * s_t, mu_t + q_hier * s_t)
 
-    # 5. Hierarchical Repeated Subsampling CP (Dunn et al., JASA 2022 Alg. 3; finite-sample conservative)
     q_sub = dunn_repeated_subsampling_q(r_stud, cal_ci, alpha=alpha, B=100, seed=42)
     out["5_HierSubsampleCP_Dunn2022"] = summarize(mu_t - q_sub * s_t, mu_t + q_sub * s_t)
 
-    # 6. Decile-Mondrian Studentized CP (Ours)
     q_mond = np.array([exact_q(r_stud[cb == b], alpha) if (cb == b).any() else q_stud for b in range(nb)])
     hw_m   = q_mond[tb] * s_t
     out["6_DecileMondrian_Ours"] = summarize(mu_t - hw_m, mu_t + hw_m)
 
-    # 7. Cell-Weighted Decile-Mondrian CP (Dunn et al. 2022 CDF-Pooling inside each decile)
     q_wmond = np.array([
         weighted_quantile(r_stud[cb == b], w_cal[cb == b], 1.0 - alpha) if (cb == b).any() else q_hier
         for b in range(nb)
@@ -869,7 +800,6 @@ def eval_conformal_selection(tr_di, tr_y, pack, q_fdr=0.05, mode="global_q20"):
     n_c       = len(y_c)
     results   = {}
 
-    # 1. Sheridan (2015) Parametric Gaussian
     z_sh = (c_te - mu_t) / s_t
     p_sh = 1.0 - scipy_stats.norm.cdf(z_sh)
     sel_sh = bh_select(p_sh, q=q_fdr)
@@ -880,7 +810,6 @@ def eval_conformal_selection(tr_di, tr_y, pack, q_fdr=0.05, mode="global_q20"):
         "Hits": n_sh,
     }
 
-    # 2-4. Exact deterministic Eq. 4 Conformal Selection (Jin & Candes 2023; Bai et al. 2025)
     # Active: Y < c -> larger V = (c - mu)/scale means more strongly active
     for name, sc_cal, sc_te in [
         ("2_CS_Clip_Bai2025",  c_cal - mu_c,  c_te - mu_t),
@@ -889,7 +818,7 @@ def eval_conformal_selection(tr_di, tr_y, pack, q_fdr=0.05, mode="global_q20"):
     ]:
         # Nulls for Active Selection: y_cal >= c_cal
         null_v = np.sort(sc_cal[y_c >= c_cal])
-        # Count calibration nulls with score >= sc_te (exact 1 + n_cal denominator!)
+        # Count calibration nulls with score >= sc_te (exact 1 + n_cal denominator)
         ge_cnt = len(null_v) - np.searchsorted(null_v, sc_te, side="left")
         p_sel  = (1.0 + ge_cnt) / float(n_c + 1)
         sel    = bh_select(p_sel, q=q_fdr)
@@ -902,7 +831,6 @@ def eval_conformal_selection(tr_di, tr_y, pack, q_fdr=0.05, mode="global_q20"):
         else:
             n_uniq_drugs, top10_share = 0, 0.0
 
-        # Three-Zone Safe Removal (H0_rem: Y < c; safely remove inactive Y >= c at FOR <= q_fdr)
         null_rem = np.sort((-sc_cal)[y_c < c_cal])
         ge_rem   = len(null_rem) - np.searchsorted(null_rem, -sc_te, side="left")
         p_rem    = (1.0 + ge_rem) / float(n_c + 1)
@@ -943,9 +871,6 @@ def eval_ood_suite(pack, lambdas=(0.0, 1.0)):
         out[tag] = rec
     return out
 
-# ------------------------------------------------------------------------------
-# 5. Zero-Retraining 5-Fold Cold-Cell Biological Audit (Exact Cleaned 341 vs 23)
-# ------------------------------------------------------------------------------
 CHEMO_WHITELIST = {
     "Cisplatin","Carboplatin","Oxaliplatin","Cyclophosphamide","Ifosfamide",
     "Melphalan","Chlorambucil","Busulfan","Dacarbazine","Temozolomide","Thiotepa",
@@ -1093,35 +1018,32 @@ def run_coldcell_bio_audit(merged_df: pd.DataFrame, train_drug_counts: dict, mec
         "tissue_coldcell_audit": tissue_stats,
     }
 
-# ------------------------------------------------------------------------------
-# 6. Master Runner
-# ------------------------------------------------------------------------------
 def run_all():
-    assert torch.cuda.is_available(), "⚠ Switch Colab Runtime to GPU (Tesla T4) before running!"
-    print(f"✓ GPU Active: {torch.cuda.get_device_name(0)}")
+    assert torch.cuda.is_available(), "[warn] Switch Colab Runtime to GPU (Tesla T4) before running!"
+    print(f"[ok] GPU Active: {torch.cuda.get_device_name(0)}")
 
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     CKPT_DIR.mkdir(parents=True, exist_ok=True)
-    print(f"✓ Output & checkpoint directory: {OUT_DIR}")
+    print(f"[ok] Output & checkpoint directory: {OUT_DIR}")
 
     ex_data    = locate_examples_data()
     splits_dir = ex_data / "experiments" / "5_fold_cross_validation" / "splits" / "response_matrices"
-    print(f"✓ Official LUDRP data root: {ex_data}")
+    print(f"[ok] Official LUDRP data root: {ex_data}")
 
     f0_ref    = load_fold_dict(splits_dir, 0)
     ref_cells = f0_ref["train"].index.astype(str).tolist()
     ref_drugs = f0_ref["train"].columns.astype(str).tolist()
     cell_to_idx = {c: i for i, c in enumerate(ref_cells)}
     drug_to_idx = {d: i for i, d in enumerate(ref_drugs)}
-    print(f"✓ Official Cold-Cell template: {len(ref_cells)} cell lines x {len(ref_drugs)} drugs")
+    print(f"[ok] Official Cold-Cell template: {len(ref_cells)} cell lines x {len(ref_drugs)} drugs")
 
-    X_expr_raw, _ = load_gene_expression_bulletproof(ex_data, ref_cells)
+    X_expr_raw, _ = load_gene_expression(ex_data, ref_cells)
     X_drug_all    = load_drug_fingerprints(ex_data, ref_drugs, fp_bits=FP_BITS)
     X_drug_t      = torch.as_tensor(X_drug_all, dtype=torch.float32, device=DEVICE)
     mech_map      = build_drug_mechanism_map(ex_data, ref_drugs)
     tissue_map    = build_tissue_map(ex_data, ref_cells)
-    print(f"✓ Total D_in = {X_expr_raw.shape[1]} genes + {X_drug_all.shape[1]} FP bits = {X_expr_raw.shape[1] + X_drug_all.shape[1]}")
-    print(f"✓ Cleaned pharmacology map: {pd.Series(mech_map).value_counts().to_dict()}\n")
+    print(f"[ok] Total D_in = {X_expr_raw.shape[1]} genes + {X_drug_all.shape[1]} FP bits = {X_expr_raw.shape[1] + X_drug_all.shape[1]}")
+    print(f"[ok] Cleaned pharmacology map: {pd.Series(mech_map).value_counts().to_dict()}\n")
 
     models_to_run = ["faithful_tabm", "decoupled_joint", "standard_d2", "cqr_quantile"]
     all_records = []
@@ -1199,21 +1121,15 @@ def run_all():
             print(f"    -> [{mtype:15s}] MSE={uq['MSE']:.4f} | MSE@10%={uq['MSE@10%']:.4f} ({uq['Red@10%']:.1f}%) | "
                   f"AUURC={uq['AUURC']:.4f} | Skill={uq['RankSkill']:.4f} | MA={uq['MA']:.4f} | AL10={uq['AL_Enrich10%']:.2f}x")
 
-    # --------------------------------------------------------------------------
-    # 7. Print Publication-Ready 5-Fold Summary Tables (Tables 1–5)
-    # --------------------------------------------------------------------------
     df_all = pd.DataFrame(all_records)
     print("\n" + "="*125)
-    print("TABLE 1: 5-FOLD COLD-CELL ACCURACY & UQ (EXACT FP128 PARITY vs. IVERSEN ET AL. 2026 PUBLISHED TABLES 1-2)")
+    print("TABLE 1: 5-FOLD COLD-CELL GDSC ACCURACY & UQ (MEAN ± SD)")
     print("="*125)
     t1_cols = ["MSE", "Pear_Glob", "Pear_DrugMed", "MSE@10%", "Red@10%", "AUURC", "RankSkill", "ErrUQ_r", "MA", "AL_Enrich10%"]
     for mtype in models_to_run:
         sub = df_all[df_all["model"] == mtype]
         parts = [f"{c}={sub[c].mean():.4f}±{sub[c].std():.4f}" for c in t1_cols]
         print(f"{mtype:16s} ({sub['params'].iloc[0]/1e6:.2f}M, {sub['train_sec'].mean():.0f}s) | " + " | ".join(parts))
-    print("-"*125)
-    print("Iversen2026 Ref  | GaussNNEns(M=10): MSE=0.235±0.004 | Pear=0.881 | DrugR=0.435 | MSE@10%=0.084±0.005 (64%) | AUURC=0.135±0.003 | Skill=0.52±0.01 | ErrUQ=0.35 | MA=0.02")
-    print("Iversen2026 Ref  | RandomForest    : MSE=0.220±0.005 | Pear=0.883 | DrugR=0.425 | MSE@10%=0.105±0.002 (52%) | AUURC=0.143±0.002 | Skill=0.42±0.02 | ErrUQ=0.28 | MA=0.10")
 
     print("\n" + "="*125)
     print("TABLE 2: EXTERNAL 90% CONFORMAL INTERVAL BENCHMARK (5-FOLD COLD-CELL MEAN ± SD)")
@@ -1276,10 +1192,10 @@ def run_all():
             print(f"                  Tissue [{tname:22s}]: cells={ts['n_cells']:3d} | MSE={ts['MSE']:.4f} | med_epi={ts['median_s_epi']:.4f} | Cov90={ts['Cov90_Mond']:.4f}")
 
     final_payload = {"records": all_records, "bio_coldcell": bio_summary}
-    out_json = OUT_DIR / "paper1_fp128_coldcell_complete_summary.json"
+    out_json = OUT_DIR / "gdsc_summary.json"
     with open(out_json, "w") as f:
         json.dump(final_payload, f, indent=2)
-    print(f"\n✓ ALL 5 TABLES & CHECKPOINTS SAVED TO: {out_json}")
+    print(f"\n[ok] ALL 5 TABLES & CHECKPOINTS SAVED TO: {out_json}")
 
 def main():
     global DATA_ROOT, BASE_OUT_ROOT, OUT_DIR, CACHE_DIR, CKPT_DIR
@@ -1289,7 +1205,7 @@ def main():
     ap.add_argument("--colab", action="store_true", help="Mount Google Drive when running on Colab")
     args = ap.parse_args()
     DATA_ROOT, BASE_OUT_ROOT = resolve_roots(args.data_dir, args.out_dir, mount_colab=args.colab)
-    OUT_DIR   = BASE_OUT_ROOT / "paper1_fp128_coldcell_final"
+    OUT_DIR   = BASE_OUT_ROOT / "gdsc"
     CACHE_DIR = OUT_DIR / "pred_cache"
     CKPT_DIR  = OUT_DIR / "model_ckpts"
     run_all()

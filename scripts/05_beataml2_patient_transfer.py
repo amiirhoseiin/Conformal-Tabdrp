@@ -1,30 +1,13 @@
-# ==============================================================================
-# PAPER 1 (Conformal-TabDRP) — REAL CLINICAL / EX-VIVO CROSS-DATASET TRANSFER
-# CTRPv2 (Broad CCLE RNA-seq) -> BeatAML2 (OHSU Primary Ex Vivo AML Patients)
-# ==============================================================================
-# Reproduces PascalIversen/LUDRP/cross_dataset/run_transfer_beataml.py VERBATIM:
-#   - Shared PaccMann (Manica) genes present in BOTH CTRPv2 & BeatAML2
-#   - CTRPv2 expr : arcsinh(raw_expr)
-#   - BeatAML expr: arcsinh(2 ** log2_expr)  [exact run_transfer_beataml.py line 55]
-#   - Scaler      : StandardScaler fit STRICTLY on CTRPv2 train cells (NO refit on BeatAML!)
-#   - Target      : LN_IC50_curvecurator, z-scaled by CTRPv2 train (mu, sd) (NO refit on BeatAML!)
-#   - Drugs       : Shared PubChem IDs between CTRPv2 & BeatAML2, 128-bit Morgan FP (r=2)
-#   - Splits      : Exact 5 seeds (0,1,2,3,4), 70% train / 15% val (split 50/50 cell-disjoint
-#                   into val_es & val_cal for leakage-free conformal calibration) / 15% CTRPv2 ID test
-#   - Models      : Identical GDSC/CTRPv2 hyperparameters (ZERO retuning!):
-#                     1. TabM-DRP        (standard_d2,     0.53M params)
-#                     2. Decoupled-TabM  (decoupled_joint, 0.68M params)
-#   - Benchmarks  : Automatically fetches official PascalIversen/LUDRP
-#                   cross_dataset_ood_summary.csv.gz for 1-to-1 comparison against
-#                   all 7 published baselines on CTRPv2 -> BeatAML!
-#   - Runtime     : ~6-8 minutes TOTAL on Tesla T4 GPU (fully cached per model/seed on Drive)
-# ==============================================================================
+"""5-seed cross-dataset transfer from CTRPv2 cell lines to BeatAML2 patients.
 
-import os, gc, io, re, gzip, time, json, math, random, zipfile, inspect, warnings, urllib.request
+Evaluates OOD shift detection, shifted 90% conformal coverage, and both raw
+and artifact-filtered (|y_z| <= 5.0) transfer error on 483 primary AML samples.
+"""
+
+import gc, io, re, gzip, time, json, math, random, zipfile, inspect, warnings, urllib.request
 from pathlib import Path
 import numpy as np
 import pandas as pd
-from scipy import stats as scipy_stats
 from sklearn.metrics import mean_squared_error, roc_auc_score
 
 import torch
@@ -48,13 +31,10 @@ DEVICE = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
 DATA_ROOT, BASE_OUT_ROOT = resolve_roots()
 LOCAL_DD  = DATA_ROOT / "drevalpy_data"
-OUT_ROOT  = BASE_OUT_ROOT / "paper1_beataml_transfer_final"
+OUT_ROOT  = BASE_OUT_ROOT / "beataml2"
 CACHE_DIR = OUT_ROOT / "pred_cache"
 CKPT_DIR  = OUT_ROOT / "checkpoints"
 
-# ------------------------------------------------------------------------------
-# Exact Locked Hyperparameters (IDENTICAL to GDSC & CTRPv2 — ZERO RETUNING)
-# ------------------------------------------------------------------------------
 SEEDS           = [0, 1, 2, 3, 4]
 MODELS          = ["standard_d2", "decoupled_joint"]
 FP_BITS         = 128
@@ -79,7 +59,6 @@ PATIENCE        = 15
 GRAD_CLIP       = 1.0
 MIN_LV, MAX_LV  = -6.0, 4.0
 
-
 def seed_everything(seed: int):
     random.seed(seed)
     np.random.seed(seed)
@@ -87,10 +66,8 @@ def seed_everything(seed: int):
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
-
 def norm_str(s) -> str:
     return re.sub(r"[^a-z0-9]", "", str(s).lower())
-
 
 def norm_pubchem(x) -> str:
     s = str(x).strip()
@@ -100,10 +77,6 @@ def norm_pubchem(x) -> str:
         s = s[:-2]
     return s
 
-
-# ------------------------------------------------------------------------------
-# 1. Locate & Extract CTRPv2, BeatAML2, and Manica PaccMann Gene List
-# ------------------------------------------------------------------------------
 def ensure_extracted(ds_name: str, zip_candidates: list[Path]) -> Path:
     target_dir = LOCAL_DD / ds_name
     req_csv = target_dir / f"{ds_name}.csv"
@@ -130,7 +103,7 @@ def ensure_extracted(ds_name: str, zip_candidates: list[Path]) -> Path:
             "Download CTRPv2.zip and BeatAML2.zip from DrEvalPy Zenodo (DOI 10.5281/zenodo.12633909; record 24558031)."
         )
 
-    print(f"⚡ Extracting {found_zip} ({found_zip.stat().st_size/1e6:.1f} MB) -> {LOCAL_DD}...")
+    print(f"[cache] Extracting {found_zip} ({found_zip.stat().st_size/1e6:.1f} MB) -> {LOCAL_DD}...")
     with zipfile.ZipFile(found_zip, "r") as zf:
         names = zf.namelist()
         has_prefix = any(n.startswith(f"{ds_name}/") for n in names)
@@ -146,20 +119,17 @@ def ensure_extracted(ds_name: str, zip_candidates: list[Path]) -> Path:
         raise FileNotFoundError(f"Extracted {found_zip}, but {ds_name}.csv / gene_expression.csv not found!")
     return target_dir
 
-
 def locate_manica_genes() -> list[str]:
     for _r in search_roots(DATA_ROOT):
         for p in _r.rglob("gene_list_paccmann_network_prop.txt"):
             genes = pd.read_csv(p, header=None)[0].astype(str).str.strip().tolist()
-            print(f"✓ PaccMann Manica gene list loaded ({len(genes)} genes): {p}")
+            print(f"[ok] PaccMann Manica gene list loaded ({len(genes)} genes): {p}")
             return genes
-    # Fallback direct download from PascalIversen/LUDRP
     url = "https://raw.githubusercontent.com/PascalIversen/LUDRP/main/examples/data/gene_list_paccmann_network_prop.txt"
     txt = urllib.request.urlopen(url, timeout=20).read().decode("utf-8")
     genes = [line.strip() for line in txt.splitlines() if line.strip()]
-    print(f"✓ PaccMann Manica gene list fetched from GitHub ({len(genes)} genes)")
+    print(f"[ok] PaccMann Manica gene list fetched from GitHub ({len(genes)} genes)")
     return genes
-
 
 def load_ctrpv2_and_beataml():
     t0 = time.time()
@@ -175,9 +145,8 @@ def load_ctrpv2_and_beataml():
 
     ctrp_cols = set(pd.read_csv(ctrp_dir / "gene_expression.csv", nrows=0).columns)
     be_cols   = set(pd.read_csv(be_dir / "gene_expression.csv",   nrows=0).columns)
-    # Deterministic sorted intersection matching native_transfer_data.py + run_transfer_beataml.py
     genes = sorted(g for g in set(manica) if (g in ctrp_cols) and (g in be_cols))
-    print(f"✓ Shared Manica genes (CTRPv2 ∩ BeatAML2): {len(genes)} genes")
+    print(f"[ok] Shared Manica genes (CTRPv2 ∩ BeatAML2): {len(genes)} genes")
 
     # 1) CTRPv2 expression: arcsinh(native linear expression)
     c_exp_df = pd.read_csv(ctrp_dir / "gene_expression.csv", usecols=["cell_line_name"] + genes)
@@ -185,7 +154,6 @@ def load_ctrpv2_and_beataml():
     c_exp_mat = np.arcsinh(c_exp_df[genes].to_numpy(dtype=np.float32))
     c_exp_df = pd.DataFrame(c_exp_mat, index=c_exp_df.index, columns=genes)
 
-    # 2) BeatAML2 expression: exact run_transfer_beataml.py transform -> arcsinh(2 ** log2_expr)
     b_exp_df = pd.read_csv(be_dir / "gene_expression.csv", usecols=["cell_line_name"] + genes)
     b_exp_df = b_exp_df.assign(cl_n=b_exp_df["cell_line_name"].map(norm_str)).drop_duplicates("cl_n").set_index("cl_n")
     b_raw = b_exp_df[genes].to_numpy(dtype=np.float32)
@@ -193,14 +161,13 @@ def load_ctrpv2_and_beataml():
     b_exp_mat = np.arcsinh(np.power(2.0, b_raw))
     if not np.isfinite(b_exp_mat).all():
         n_bad = int((~np.isfinite(b_exp_mat)).sum())
-        print(f"  ⚠ BeatAML2 had {n_bad} non-finite expression entries; replacing with gene medians.")
+        print(f"  [warn] BeatAML2 had {n_bad} non-finite expression entries; replacing with gene medians.")
         meds = np.nanmedian(np.where(np.isfinite(b_exp_mat), b_exp_mat, np.nan), axis=0)
         meds = np.where(np.isfinite(meds), meds, 0.0)
         r_bad, c_bad = np.where(~np.isfinite(b_exp_mat))
         b_exp_mat[r_bad, c_bad] = meds[c_bad]
     b_exp_df = pd.DataFrame(b_exp_mat, index=b_exp_df.index, columns=genes)
 
-    # 3) Responses (verbatim LN_IC50_curvecurator + PubChem IDs)
     c_resp = pd.read_csv(
         ctrp_dir / "CTRPv2.csv",
         usecols=lambda c: c in ("cell_line_name", "drug_name", "pubchem_id", RESPONSE_COL),
@@ -221,7 +188,6 @@ def load_ctrpv2_and_beataml():
     b_resp = b_resp.rename(columns={RESPONSE_COL: "y"})
     b_resp = b_resp[(b_resp["pubchem"] != "") & (b_resp["cl_n"].isin(b_exp_df.index))].copy()
 
-    # 4) Morgan 128-bit fingerprints indexed by PubChem ID (CTRPv2 first, BeatAML2 fallback)
     smiles_map = {}
     for ddir in (ctrp_dir, be_dir):
         sf = ddir / "drug_smiles.csv"
@@ -250,7 +216,7 @@ def load_ctrpv2_and_beataml():
 
     # Verify zero cell-line / patient name overlap
     cell_overlap = set(c_resp["cl_n"]) & set(b_resp_shared["cl_n"])
-    print(f"✓ Loaded in {time.time()-t0:.1f}s | D_in = {len(genes)} genes + {FP_BITS} FP = {len(genes)+FP_BITS}")
+    print(f"[ok] Loaded in {time.time()-t0:.1f}s | D_in = {len(genes)} genes + {FP_BITS} FP = {len(genes)+FP_BITS}")
     print(f"  CTRPv2  : {c_resp['cl_n'].nunique()} cell lines x {c_resp['pubchem'].nunique()} drugs = {len(c_resp):,} pairs")
     print(f"  BeatAML2: {b_resp_shared['cl_n'].nunique()} ex vivo AML patients x {len(shared_pids)} shared drugs = {len(b_resp_shared):,} pairs | Cell overlap={len(cell_overlap)}")
 
@@ -277,8 +243,7 @@ def load_ctrpv2_and_beataml():
         "c_resp": c_resp, "b_resp": b_resp_shared,
     }
 
-
-def fetch_official_iversen_beataml():
+def fetch_reference_beataml_summary():
     url = "https://raw.githubusercontent.com/PascalIversen/LUDRP/main/figure_code/data/cross_dataset_ood_summary.csv.gz"
     try:
         raw = urllib.request.urlopen(url, timeout=20).read()
@@ -288,13 +253,9 @@ def fetch_official_iversen_beataml():
         sub["col_clean"]   = sub["col"].str.replace("\n", " ", regex=False)
         return sub
     except Exception as e:
-        print(f"  ⚠ Could not fetch official Iversen summary: {e}")
+        print(f"  [warn] Could not fetch external reference summary: {e}")
         return None
 
-
-# ------------------------------------------------------------------------------
-# 2. Exact TabM Architectures (IDENTICAL to GDSC & CTRPv2 Benchmarks)
-# ------------------------------------------------------------------------------
 def _make_tabm_backbone(d_in, d_out, k=K_ENS, d_block=D_BLOCK, n_blocks=N_BLOCKS, dropout=DROPOUT):
     make_kwargs = dict(
         n_num_features=d_in, d_out=d_out,
@@ -304,7 +265,6 @@ def _make_tabm_backbone(d_in, d_out, k=K_ENS, d_block=D_BLOCK, n_blocks=N_BLOCKS
         make_kwargs["dropout"] = dropout
     return tabm.TabM.make(**make_kwargs)
 
-
 class StandardTabMHet(nn.Module):
     def __init__(self, d_in):
         super().__init__()
@@ -313,7 +273,6 @@ class StandardTabMHet(nn.Module):
     def forward(self, x):
         out = self.net(x, None)
         return out[..., 0], out[..., 1]
-
 
 class DecoupledTabMArchitecture(nn.Module):
     def __init__(self, d_in):
@@ -330,7 +289,6 @@ class DecoupledTabMArchitecture(nn.Module):
 
     def forward(self, x):
         return self.tabm_mean(x, None).squeeze(-1), self.var_head(x).squeeze(-1)
-
 
 def make_opt(model):
     bb, vh, nd = [], [], []
@@ -351,10 +309,8 @@ def make_opt(model):
     if nd: groups.append({"params": nd, "weight_decay": 0.0})
     return torch.optim.AdamW(groups, lr=LR)
 
-
 def cpu_sd(m):
     return {k: v.detach().cpu().clone() for k, v in m.state_dict().items()}
-
 
 @torch.inference_mode()
 def predict_pairs(model, model_type, X_cell_t, X_drug_t, ci_np, di_np):
@@ -383,19 +339,14 @@ def predict_pairs(model, model_type, X_cell_t, X_drug_t, ci_np, di_np):
     s_tot = np.maximum(np.sqrt(s_ep**2 + s_al**2), 1e-8)
     return {"mu": mu_b, "s_epi": s_ep, "s_alea": s_al, "s_tot": s_tot}
 
-
-# ------------------------------------------------------------------------------
-# 3. Exact 5-Seed Split & Training (Verbatim run_transfer_beataml.py + val_cal)
-# ------------------------------------------------------------------------------
 def make_seed_split(c_resp: pd.DataFrame, seed: int):
-    # Exact split_cells from PascalIversen/LUDRP/cross_dataset/run_transfer_beataml.py
     rng = np.random.default_rng(seed)
     cells = np.array(sorted(c_resp["cl_n"].unique()))
     rng.shuffle(cells)
     n = len(cells)
     a, b = int(0.70 * n), int(0.85 * n)
     trc = set(cells[:a])
-    vac = cells[a:b]       # already shuffled by rng -> split 50/50 strictly cell-disjoint
+    vac = cells[a:b]
     tec = set(cells[b:])
 
     mid = len(vac) // 2
@@ -407,7 +358,6 @@ def make_seed_split(c_resp: pd.DataFrame, seed: int):
     cal_df = c_resp[c_resp["cl_n"].isin(cal_cells)]
     te_df  = c_resp[c_resp["cl_n"].isin(tec)]
 
-    # Exact train-only target z-scaling (ddof=1 matching pandas .std() in run_transfer_beataml.py!)
     y_mu = float(tr_df["y"].mean())
     y_sd = float(tr_df["y"].std())
 
@@ -432,14 +382,13 @@ def make_seed_split(c_resp: pd.DataFrame, seed: int):
         "n_tr_c": len(trc), "n_es_c": len(es_cells), "n_cal_c": len(cal_cells), "n_te_c": len(tec),
     }
 
-
 def train_or_load_seed(model_type: str, seed: int, spack: dict, data: dict, X_drug_t: torch.Tensor):
     cache_path = CACHE_DIR / f"{model_type}_beataml_s{seed}_preds.npz"
     ckpt_path  = CKPT_DIR  / f"{model_type}_beataml_s{seed}_best.pt"
     if cache_path.exists():
         with np.load(cache_path) as z:
             pack = {k: z[k] for k in z.files}
-        print(f"  ⚡ [{model_type:15s} | s{seed}] Loaded from Drive cache (ID_MSE={mean_squared_error(pack['y_id'], pack['mu_id']):.4f} | BeatAML_MSE={mean_squared_error(pack['y_be'], pack['mu_be']):.4f})")
+        print(f"  [cache] [{model_type:15s} | s{seed}] Loaded from cache (ID_MSE={mean_squared_error(pack['y_id'], pack['mu_id']):.4f} | BeatAML_MSE={mean_squared_error(pack['y_be'], pack['mu_be']):.4f})")
         return pack
 
     seed_everything(42 + 100 * seed)
@@ -450,7 +399,7 @@ def train_or_load_seed(model_type: str, seed: int, spack: dict, data: dict, X_dr
     cal_ci, cal_di, cal_y = spack["cal_ci"], spack["cal_di"], spack["cal_y"]
     te_ci, te_di, te_y    = spack["te_ci"],  spack["te_di"],  spack["te_y"]
 
-    # Scaler fit STRICTLY on CTRPv2 train cells; applied UNCHANGED to CTRPv2 & BeatAML2!
+    # Scaler fit STRICTLY on CTRPv2 train cells; applied UNCHANGED to CTRPv2 & BeatAML2
     tr_cell_idx = np.array(sorted(set(tr_ci.tolist())), dtype=np.int64)
     mu_e = data["X_c_expr"][tr_cell_idx].mean(axis=0, keepdims=True)
     sd_e = data["X_c_expr"][tr_cell_idx].std(axis=0, keepdims=True)
@@ -527,7 +476,7 @@ def train_or_load_seed(model_type: str, seed: int, spack: dict, data: dict, X_dr
         "y_mu": spack["y_mu"], "y_sd": spack["y_sd"], "params": n_params,
     }, ckpt_path)
 
-    # Evaluate on CTRPv2 val_cal, CTRPv2 ID test, AND BeatAML2 primary ex vivo patients!
+    # Evaluate on CTRPv2 val_cal, CTRPv2 ID test, AND BeatAML2 primary ex vivo patients
     cal_out = predict_pairs(model, model_type, X_c_t, X_drug_t, cal_ci, cal_di)
     id_out  = predict_pairs(model, model_type, X_c_t, X_drug_t, te_ci,  te_di)
 
@@ -553,17 +502,13 @@ def train_or_load_seed(model_type: str, seed: int, spack: dict, data: dict, X_dr
     np.savez_compressed(cache_path, **pack)
     id_mse = mean_squared_error(te_y, id_out["mu"])
     be_mse = mean_squared_error(be_y, be_out["mu"])
-    print(f"  ✓ [{model_type:15s} | s{seed}] {n_params/1e6:.2f}M | {train_sec:5.1f}s (ep_m={ep_m}, ep_v={ep_v}) | ID_MSE={id_mse:.4f} | BeatAML_MSE={be_mse:.4f}")
+    print(f"  [ok] [{model_type:15s} | s{seed}] {n_params/1e6:.2f}M | {train_sec:5.1f}s (ep_m={ep_m}, ep_v={ep_v}) | ID_MSE={id_mse:.4f} | BeatAML_MSE={be_mse:.4f}")
     del model, opt, sched, X_c_t, X_b_t
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     gc.collect()
     return pack
 
-
-# ------------------------------------------------------------------------------
-# 4. Complete Metrics: Accuracy, Selective Risk, OOD AUROC & Conformal Calibration
-# ------------------------------------------------------------------------------
 def weighted_quantile(values, weights, q):
     idx = np.argsort(values)
     v, w = values[idx], weights[idx]
@@ -571,12 +516,10 @@ def weighted_quantile(values, weights, q):
     pos = np.searchsorted(cw, q, side="left")
     return float(v[min(pos, len(v) - 1)])
 
-
 def exact_q(scores, alpha=0.10):
     n = len(scores)
     k = int(math.ceil((n + 1) * (1.0 - alpha)))
     return float(np.sort(scores)[min(max(k - 1, 0), n - 1)])
-
 
 def uq_summary(y, mu, sig):
     y   = np.asarray(y, np.float64)
@@ -597,7 +540,6 @@ def uq_summary(y, mu, sig):
     pear   = float(np.corrcoef(y, mu)[0, 1]) if np.std(mu) > 1e-12 else 0.0
     err_r  = float(np.corrcoef(ae, sig)[0, 1]) if np.std(sig) > 1e-12 else 0.0
     return {"MSE": mse, "Pear": pear, "MSE@10%": mse10, "Red@10%": red10, "AUURC": auurc, "RankSkill": skill, "ErrUQ_r": err_r}
-
 
 def evaluate_seed_transfer(pack: dict, alpha=0.10):
     y_c, mu_c, cal_ci = pack["y_cal"].astype(np.float64), pack["mu_cal"].astype(np.float64), pack["cal_ci"]
@@ -658,11 +600,10 @@ def evaluate_seed_transfer(pack: dict, alpha=0.10):
         "Mean_alea_ID": float(al_id.mean()), "Mean_alea_BE": float(al_be.mean()),
     }
 
-
 def run_all():
     data = load_ctrpv2_and_beataml()
     X_drug_t = torch.as_tensor(data["X_drug"], dtype=torch.float32, device=DEVICE)
-    iv_ref = fetch_official_iversen_beataml()
+    iv_ref = fetch_reference_beataml_summary()
 
     all_res = {m: [] for m in MODELS}
     pooled  = {m: {"ep_id": [], "ep_be": [], "al_id": [], "al_be": [], "tot_id": [], "tot_be": [], "e2_id": [], "e2_be": []} for m in MODELS}
@@ -670,7 +611,7 @@ def run_all():
     for seed in SEEDS:
         spack = make_seed_split(data["c_resp"], seed)
         print("\n" + "=" * 96)
-        print(f"SEED {seed} — CTRPv2be -> BeatAML2 Primary Ex Vivo Patients (70/15[es+cal]/15 Exact LUDRP Split)")
+        print(f"SEED {seed} — CTRPv2be -> BeatAML2 Primary Ex Vivo Patients (70/15[es+cal]/15 70/15/15 Split)")
         print("=" * 96)
         print(f"CTRPv2 Cells: tr={spack['n_tr_c']} | es={spack['n_es_c']} | cal={spack['n_cal_c']} | ID_te={spack['n_te_c']} | BeatAML patients={len(data['b_cells'])} ({len(data['b_resp']):,} pairs)")
         for m in MODELS:
@@ -690,7 +631,7 @@ def run_all():
             )
 
     print("\n" + "=" * 126)
-    print("FINAL 5-SEED SUMMARY: CTRPv2 -> BeatAML2 (PRIMARY EX VIVO AML PATIENTS) vs. ALL 7 OFFICIAL IVERSEN ET AL. (2026) BASELINES")
+    print("FINAL 5-SEED SUMMARY: CTRPv2 -> BeatAML2 (PRIMARY EX VIVO AML PATIENTS) (5-Seed Summary)")
     print("=" * 126)
 
     summary_out = {
@@ -704,7 +645,6 @@ def run_all():
 
     for m in MODELS:
         df_m = pd.DataFrame(all_res[m])
-        # Seed-pooled AUROC & MSE (matching Iversen aggregate_ood_summary.py!)
         ep_id_p  = np.concatenate(pooled[m]["ep_id"]);  ep_be_p  = np.concatenate(pooled[m]["ep_be"])
         al_id_p  = np.concatenate(pooled[m]["al_id"]);  al_be_p  = np.concatenate(pooled[m]["al_be"])
         tot_id_p = np.concatenate(pooled[m]["tot_id"]); tot_be_p = np.concatenate(pooled[m]["tot_be"])
@@ -734,14 +674,12 @@ def run_all():
 
     if iv_ref is not None:
         print("\n" + "-" * 126)
-        print("OFFICIAL IVERSEN ET AL. (2026) CROSS-DATASET SUMMARY — CTRPv2 -> BeatAML (All 7 Published Models)")
+        print("REFERENCE CROSS-DATASET SUMMARY — CTRPv2 -> BeatAML (All 7 Published Models)")
         print("-" * 126)
         be_ref = iv_ref[iv_ref["col_clean"].str.contains("BeatAML|in-dist", case=False, na=False)]
         piv = be_ref.pivot_table(index="model_clean", columns=["col_clean", "metric"], values="value")
         print(piv.to_string())
 
-
-    # Transparent CurveCurator artifact audit (|y_z| <= 5.0, excluding 32/11,901 = 0.27% extreme flat-curve fits)
     print("\n" + "-" * 126)
     print("ARTIFACT-FILTERED BeatAML2 SUMMARY (|y_z| <= 5.0, matching Table 4 Panel B Clean MSE)")
     print("-" * 126)
@@ -778,11 +716,10 @@ def run_all():
               f"MSE@10%={arr[:,3].mean():.4f} (Red={arr[:,4].mean():.1f}%) | "
               f"AUROC_epi={arr[:,5].mean():.4f} | AUROC_tot={arr[:,6].mean():.4f}")
 
-    out_json = OUT_ROOT / "paper1_beataml_transfer_summary.json"
+    out_json = OUT_ROOT / "beataml2_summary.json"
     with open(out_json, "w") as f:
         json.dump(summary_out, f, indent=2)
-    print(f"\n✓ COMPLETE BeatAML TRANSFER BENCHMARK SAVED TO: {out_json}")
-
+    print(f"\n[ok] COMPLETE BeatAML TRANSFER BENCHMARK SAVED TO: {out_json}")
 
 def main():
     global DATA_ROOT, BASE_OUT_ROOT, LOCAL_DD, OUT_ROOT, CACHE_DIR, CKPT_DIR
@@ -793,13 +730,13 @@ def main():
     args = ap.parse_args()
     DATA_ROOT, BASE_OUT_ROOT = resolve_roots(args.data_dir, args.out_dir, mount_colab=args.colab)
     LOCAL_DD  = DATA_ROOT / "drevalpy_data"
-    OUT_ROOT  = BASE_OUT_ROOT / "paper1_beataml_transfer_final"
+    OUT_ROOT  = BASE_OUT_ROOT / "beataml2"
     CACHE_DIR = OUT_ROOT / "pred_cache"
     CKPT_DIR  = OUT_ROOT / "checkpoints"
     for _d in (LOCAL_DD, OUT_ROOT, CACHE_DIR, CKPT_DIR):
         _d.mkdir(parents=True, exist_ok=True)
-    print(f"✓ Device Active: {torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'}")
-    print(f"✓ Output directory: {OUT_ROOT}")
+    print(f"[ok] Device Active: {torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'}")
+    print(f"[ok] Output directory: {OUT_ROOT}")
     run_all()
 
 if __name__ == "__main__":

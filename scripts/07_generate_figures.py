@@ -1,20 +1,9 @@
-# ==============================================================================
-# PAPER 1 (Conformal-TabDRP): PUBLICATION-GRADE 300-DPI FIGURE GENERATOR
-# ==============================================================================
-# Generates 6 multi-panel vector (PDF) + raster (PNG, 300 DPI) figures directly
-# from the saved 5-fold Cold-Cell GDSC, CTRPv2, and LightGBM Drive caches
-# (ZERO model retraining — finishes in ~30–60s on Colab CPU or GPU!).
-#
-# Output directory (default: <out-dir>/paper1_figures_300dpi/):
-#     - Fig1_Conformal_TabDRP_Overview.{pdf,png}
-#     - Fig2_Accuracy_RiskCoverage_Pareto.{pdf,png}
-#     - Fig3_ClusterAware_Conformal_Granularity.{pdf,png}
-#     - Fig4_Conformal_Selection_ThreeZone.{pdf,png}
-#     - Fig5_OOD_Decomposition_Widening.{pdf,png}
-#     - Fig6_Biological_Validation_Pathways.{pdf,png}
-# ==============================================================================
+"""Generate publication figures (Figures 1-6 and Supplementary Figure S1).
 
-import os, sys, math, json, warnings
+Reads saved prediction caches and writes 300-DPI PDF and PNG figures.
+"""
+
+import sys, math, warnings
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -22,22 +11,17 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.ticker as mticker
-from matplotlib.patches import Patch, FancyBboxPatch, FancyArrowPatch
-from matplotlib.lines import Line2D
-from sklearn.metrics import roc_auc_score
+from matplotlib.patches import FancyBboxPatch, FancyArrowPatch
 
 warnings.filterwarnings("ignore")
 
-# ------------------------------------------------------------------------------
-# 1. Global Publication Styling (Bioinformatics / Nature-clean, colorblind-safe)
-# ------------------------------------------------------------------------------
 PALETTE = {
     "standard_d2":     "#0072B2",  # Okabe-Ito Deep Blue (Selective-UQ Champion)
     "decoupled_joint": "#009E73",  # Okabe-Ito Bluish Green (MSE/MA/OOD Champion)
     "faithful_tabm":   "#6D28D9",  # Deep Violet (Stop-Grad ablation)
     "cqr_quantile":    "#CC79A7",  # Okabe-Ito Reddish Purple (CQR)
     "lightgbm":        "#E69F00",  # Okabe-Ito Orange (GBDT)
-    "gauss_nn_ens":    "#D55E00",  # Okabe-Ito Vermilion (Iversen Best NN)
+    "gauss_nn_ens":    "#D55E00",  # Vermilion (GaussNNEns reference)
     "gauss_nn":        "#F59E0B",  # Amber
     "random_forest":   "#374151",  # Charcoal Slate
     "evidential":      "#0EA5E9",  # Sky
@@ -94,11 +78,8 @@ def save_fig(fig, out_dir: Path, stem: str):
         p = out_dir / f"{stem}.{ext}"
         fig.savefig(p, dpi=300, bbox_inches="tight", pad_inches=0.10, facecolor="white")
     plt.close(fig)
-    print(f"  ✓ Saved {stem}.pdf & {stem}.png (300 DPI)")
+    print(f"  [ok] Saved {stem}.pdf & {stem}.png (300 DPI)")
 
-# ------------------------------------------------------------------------------
-# 2. Math Helpers (Exact Conformal & Risk-Coverage Evaluation)
-# ------------------------------------------------------------------------------
 def exact_q(scores, alpha=0.10):
     n = len(scores)
     if n == 0:
@@ -143,9 +124,6 @@ def compute_ma(ae, sigma):
     emp = np.array([0.0 if q == 0 else (1.0 if q == 1 else np.mean(z <= st.norm.ppf((1 + q) / 2))) for q in qs])
     return float(_trapz(np.abs(emp - qs), qs))
 
-# ------------------------------------------------------------------------------
-# 3. Cache Loaders (Reads Saved 5-Fold .npz / Zenodo CSVs; Graceful Fallback)
-# ------------------------------------------------------------------------------
 def load_fold_packs(pred_dir: Path, model_name: str, tag: str, folds=(0, 1, 2, 3, 4)):
     packs = []
     for f in folds:
@@ -201,9 +179,6 @@ def load_zenodo_ctrpv2_rc(zenodo_res_dir: Path, grid):
             out[name] = (np.mean(curves, axis=0), np.std(curves, axis=0))
     return out
 
-# ==============================================================================
-# FIGURE 1: CONFORMAL-TABDRP OVERVIEW & LEAKAGE-FREE WORKFLOW SCHEMATIC
-# ==============================================================================
 def make_figure1(out_dir: Path):
     fig, ax = plt.subplots(figsize=(15.6, 6.4))
     ax.set_xlim(0, 100)
@@ -238,9 +213,7 @@ def make_figure1(out_dir: Path):
         # Subtle column backdrop
         box(sx, 1.4, sw, 36.8, fc=fc, ec="#CBD5E1", lw=0.85, radius=0.9, zorder=1)
 
-    # --------------------------------------------------------------------------
     # STAGE 1: Data & Leakage-Free Cell-Disjoint Splitting
-    # --------------------------------------------------------------------------
     box(2.2, 26.8, 19.1, 10.2, fc="white", ec="#93C5FD", lw=1.1)
     ax.text(11.75, 35.4, "Dual Pharmacogenomic Screens", ha="center", va="center",
             fontsize=8.3, fontweight="bold", color="#1E3A8A")
@@ -266,9 +239,7 @@ def make_figure1(out_dir: Path):
         ax.text(3.7, sy + 2.45, stitle, ha="left", va="center", fontsize=7.5, fontweight="bold", color=sec, zorder=4)
         ax.text(3.7, sy + 0.95, ssub,   ha="left", va="center", fontsize=6.55, color="#334155", zorder=4)
 
-    # --------------------------------------------------------------------------
     # STAGE 2: Single-Backbone Rank-1 TabM Ensembles (K=8)
-    # --------------------------------------------------------------------------
     box(26.0, 29.8, 23.1, 7.2, fc="white", ec="#38BDF8", lw=1.15)
     ax.text(37.55, 35.4, r"Shared Rank-1 TabM Backbone ($K = 8$)", ha="center", va="center",
             fontsize=8.3, fontweight="bold", color="#0072B2")
@@ -311,14 +282,11 @@ def make_figure1(out_dir: Path):
     ax.text(37.55, 4.1, r"$\bar{\mu}(x)$   |   $\hat{\sigma}_{\mathrm{epi}}^2 = \mathrm{Var}_k(\hat{\mu}_k)$   |   $\hat{\sigma}_{\mathrm{tot}} = \sqrt{\hat{\sigma}_{\mathrm{alea}}^2 + \hat{\sigma}_{\mathrm{epi}}^2}$",
             ha="center", va="center", fontsize=7.6, color="#1E293B")
 
-    # Clean inter-stage connectors (Stage 1 -> Stage 2; Stage 2 outputs -> BOTH Stage 3 blocks)
     arrow(21.7, 31.8, 25.7, 33.4, col="#1E3A8A", lw=1.6)
     arrow(49.4, 5.8,  53.5, 27.0, col="#0072B2", lw=1.5)
     arrow(49.4, 5.2,  53.5, 11.4, col="#009E73", lw=1.5)
 
-    # --------------------------------------------------------------------------
     # STAGE 3: Cluster-Aware Conformal Calibration & Three-Zone Screening
-    # --------------------------------------------------------------------------
     box(53.8, 21.2, 20.8, 15.8, fc="white", ec="#10B981", lw=1.2)
     ax.text(64.2, 35.4, "Cluster-Aware 90% Intervals", ha="center", va="center",
             fontsize=8.3, fontweight="bold", color="#047857")
@@ -351,9 +319,7 @@ def make_figure1(out_dir: Path):
     arrow(74.9, 29.0, 79.0, 29.0, col="#B45309", lw=1.5)
     arrow(74.9, 11.4, 79.0, 11.4, col="#B45309", lw=1.5)
 
-    # --------------------------------------------------------------------------
     # STAGE 4: Deployment Safety & 5-Fold Biological Audits
-    # --------------------------------------------------------------------------
     box(79.3, 21.2, 18.5, 15.8, fc="white", ec="#F59E0B", lw=1.2)
     ax.text(88.55, 35.4, "OOD & Clinical Shift Tests", ha="center", va="center",
             fontsize=8.2, fontweight="bold", color="#B45309")
@@ -374,9 +340,6 @@ def make_figure1(out_dir: Path):
     fig.tight_layout(pad=0.35)
     save_fig(fig, out_dir, "Fig1_Conformal_TabDRP_Overview")
 
-# ==============================================================================
-# FIGURE 2: ACCURACY, RISK-COVERAGE CURVES & PARAMETER-EFFICIENCY PARETO
-# ==============================================================================
 def make_figure2(gdsc_dir: Path, ctrp_dir: Path, pol_dir: Path, zenodo_dir: Path, out_dir: Path):
     fig, axes = plt.subplots(1, 3, figsize=(16.0, 4.7), gridspec_kw={"width_ratios": [1.15, 1.15, 1.05]})
     grid = np.linspace(0.05, 1.00, 40)
@@ -405,7 +368,6 @@ def make_figure2(gdsc_dir: Path, ctrp_dir: Path, pol_dir: Path, zenodo_dir: Path
         ax.plot(grid * 100, m, label="LightGBM (Local, ~10× slower)", color=PALETTE["lightgbm"], linestyle="-.", linewidth=1.8)
         ax.fill_between(grid * 100, m - s, m + s, color=PALETTE["lightgbm"], alpha=0.10, linewidth=0)
 
-    # Exact published anchor points from Iversen et al. (2026) Tables 1-2 (10%, 50%, 100%)
     ax.plot([10, 50, 100], [0.084, 0.129, 0.235], "o--", color=PALETTE["gauss_nn_ens"],
             markersize=6.2, linewidth=1.3, label="GaussNNEns (Iversen, 2.88M)", zorder=6)
     ax.plot([10, 50, 100], [0.105, 0.140, 0.220], "s:", color=PALETTE["random_forest"],
@@ -453,7 +415,6 @@ def make_figure2(gdsc_dir: Path, ctrp_dir: Path, pol_dir: Path, zenodo_dir: Path
                 ax.plot(grid * 100, m, label=zlbl, color=zcol, linestyle=zls, linewidth=zlw)
                 ax.fill_between(grid * 100, m - s, m + s, color=zcol, alpha=0.08, linewidth=0)
     else:
-        # Locked exact 10%, 50%, 100% Zenodo anchors fallback
         ax.plot([10, 50, 100], [0.0492, 0.102, 0.2741], "o--", color=PALETTE["gauss_nn_ens"], label="GaussNNEns (Zenodo, 2.88M)")
         ax.plot([10, 50, 100], [0.0510, 0.098, 0.2364], "s-.", color=PALETTE["random_forest"], label="RandomForest (Zenodo, 500t)")
 
@@ -507,13 +468,9 @@ def make_figure2(gdsc_dir: Path, ctrp_dir: Path, pol_dir: Path, zenodo_dir: Path
     fig.tight_layout(w_pad=2.2)
     save_fig(fig, out_dir, "Fig2_Accuracy_RiskCoverage_Pareto")
 
-# ==============================================================================
-# FIGURE 3: CLUSTER-AWARE CONFORMAL CALIBRATION & GRANULARITY TRADE-OFF
-# ==============================================================================
 def make_figure3(gdsc_dir: Path, ctrp_dir: Path, out_dir: Path):
     fig, axes = plt.subplots(1, 3, figsize=(16.0, 4.7), gridspec_kw={"width_ratios": [1.18, 1.02, 1.15]})
 
-    # --- Panel A: Decile-Wise Conditional Coverage (CTRPv2 standard_d2 — cleanest showcase) ---
     ax = axes[0]
     add_panel_label(ax, "a")
     packs_c = load_fold_packs(ctrp_dir / "pred_cache", "standard_d2", "ctrpv2")
@@ -586,7 +543,6 @@ def make_figure3(gdsc_dir: Path, ctrp_dir: Path, out_dir: Path):
     ax.set_ylim(50, 102)
     ax.legend(loc="lower left", fontsize=7.6)
 
-    # --- Panel B: Per-Cell-Line Coverage Distribution (Cluster-Level Exchangeability Audit) ---
     ax = axes[1]
     add_panel_label(ax, "b")
     if packs_g:
@@ -608,10 +564,8 @@ def make_figure3(gdsc_dir: Path, ctrp_dir: Path, out_dir: Path):
     ax.set_xlim(62, 101)
     ax.legend(loc="upper left", fontsize=7.4)
 
-    # --- Panel C: Granularity Bias-Variance Trade-off (B = 1 vs 5 vs 10; Exact Locked Numbers) ---
     ax = axes[2]
     add_panel_label(ax, "c")
-    # Locked verified 5-fold Cell-Weighted trajectories (AIW, WorstDec)
     trajs = [
         ("GDSC: TabM-DRP",       [(1.4398, 88.54), (1.4480, 88.57), (1.4487, 87.61)], PALETTE["standard_d2"],     "-"),
         ("GDSC: Decoupled-TabM", [(1.4550, 87.85), (1.4683, 88.59), (1.4679, 87.91)], PALETTE["decoupled_joint"], "-"),
@@ -646,9 +600,6 @@ def make_figure3(gdsc_dir: Path, ctrp_dir: Path, out_dir: Path):
     fig.tight_layout(w_pad=2.1)
     save_fig(fig, out_dir, "Fig3_ClusterAware_Conformal_Granularity")
 
-# ==============================================================================
-# FIGURE 4: CONFORMAL SELECTION & THREE-ZONE DRUG TRIAGE
-# ==============================================================================
 def make_figure4(gdsc_dir: Path, ctrp_dir: Path, out_dir: Path):
     fig, axes = plt.subplots(1, 3, figsize=(16.0, 4.7), gridspec_kw={"width_ratios": [1.05, 1.18, 1.08]})
 
@@ -668,7 +619,7 @@ def make_figure4(gdsc_dir: Path, ctrp_dir: Path, out_dir: Path):
     ax.bar(x + 0.5*w, soft,  w, label="CS-SoftFl_q50 (Ours)", color=PALETTE["cs_softfl"])
     ax.bar(x + 1.5*w, uqraw, w, label="CS-UQ_Raw (Ours)", color=PALETTE["cs_uqraw"])
 
-    # Annotate exact CTRPv2 jump!
+    # Annotate exact CTRPv2 jump
     for idx, gain in [(2, "+7.99 pp"), (3, "+7.73 pp")]:
         ax.annotate(gain, xy=(x[idx] + 1.5*w, uqraw[idx]), xytext=(x[idx] + 0.9*w, uqraw[idx] + 4.8),
                     fontsize=7.8, fontweight="bold", color=PALETTE["cs_uqraw"], ha="center",
@@ -732,7 +683,6 @@ def make_figure4(gdsc_dir: Path, ctrp_dir: Path, out_dir: Path):
             y_c, mu_c, s_c = p["y_cal"].astype(np.float64), p["mu_c"].astype(np.float64), np.maximum(p["s_c"].astype(np.float64), 1e-8)
             y_t, mu_t, s_t = p["y_te"].astype(np.float64),  p["mu_t"].astype(np.float64), np.maximum(p["s_t"].astype(np.float64), 1e-8)
             s_e = np.maximum(p["s_e"].astype(np.float64), 1e-8)
-            # Strictly out-of-calibration cutoff from cell-disjoint val_es (zero leakage into val_cal!)
             c_val = float(np.quantile(p["y_es"].astype(np.float64), 0.20)) if "y_es" in p else float(np.quantile(y_c, 0.20))
             tau_q50 = float(np.median(s_e))
             is_act = (y_t < c_val)
@@ -786,9 +736,6 @@ def make_figure4(gdsc_dir: Path, ctrp_dir: Path, out_dir: Path):
     fig.tight_layout(w_pad=2.2)
     save_fig(fig, out_dir, "Fig4_Conformal_Selection_ThreeZone")
 
-# ==============================================================================
-# FIGURE 5: SYNTHETIC OOD + REAL BeatAML2 CLINICAL TRANSFER & CONFORMAL SHIFT
-# ==============================================================================
 def make_figure5(gdsc_dir: Path, ctrp_dir: Path, out_dir: Path):
     fig, axes = plt.subplots(1, 3, figsize=(16.6, 5.1), gridspec_kw={"width_ratios": [1.08, 1.18, 1.00]})
 
@@ -821,7 +768,6 @@ def make_figure5(gdsc_dir: Path, ctrp_dir: Path, out_dir: Path):
     ax.set_ylim(0.40, 1.07)
     ax.legend(loc="upper left", fontsize=7.0, ncol=2)
 
-    # --- Panel B: Real Clinical Transfer CTRPv2 -> BeatAML2 (483 Primary AML Patients) ---
     ax = axes[1]
     add_panel_label(ax, "b")
     be_items = [
@@ -855,7 +801,6 @@ def make_figure5(gdsc_dir: Path, ctrp_dir: Path, out_dir: Path):
     ax.set_xlim(0.45, 1.09)
     ax.grid(axis="x", linestyle=":", alpha=0.45)
 
-    # --- Panel C: Parameter-Free Conformal Protection Under Real Patient Shift (BeatAML2) ---
     ax = axes[2]
     add_panel_label(ax, "c")
     mods = ["Decoupled-TabM\n(0.57M, 5 seeds)", "TabM-DRP\n(0.45M, 5 seeds)"]
@@ -894,9 +839,6 @@ def make_figure5(gdsc_dir: Path, ctrp_dir: Path, out_dir: Path):
     fig.tight_layout(w_pad=1.8)
     save_fig(fig, out_dir, "Fig5_OOD_Decomposition_Widening")
 
-# ==============================================================================
-# FIGURE 6: BIOLOGICAL GROUNDING, UNSEEN TISSUE AUDIT & 5-FOLD IG/PATHWAYS
-# ==============================================================================
 def make_figure6(out_dir: Path):
     fig, axes = plt.subplots(1, 3, figsize=(16.0, 4.9), gridspec_kw={"width_ratios": [1.10, 1.05, 1.15]})
 
@@ -936,8 +878,7 @@ def make_figure6(out_dir: Path):
     ax = axes[1]
     add_panel_label(ax, "b")
     metrics_x = np.arange(3)
-    # Show Decoupled-TabM and standard_d2 grouped cleanly: MSE, med sigma_epi, Cov90 (scaled cleanly via twin axis or grouped)
-    # Use clean 2-bar-per-metric normalized comparison with dual y-axis!
+    # Use clean 2-bar-per-metric normalized comparison with dual y-axis
     w = 0.32
     hema_vals  = [0.2308, 0.1554]  # MSE, med_epi (Decoupled-TabM)
     solid_vals = [0.2158, 0.1377]
@@ -981,7 +922,7 @@ def make_figure6(out_dir: Path):
     for i, v in enumerate(rhos):
         ax.text(v + 0.015, y_pos[i], f"ρ = {v:.3f}", va="center", fontsize=7.8, fontweight="bold", color=cols[i])
 
-    # Inset callout placed cleanly in right open whitespace (zero bar/text collision!)
+    # Inset callout placed cleanly in right open whitespace (zero bar/text collision)
     ax.text(0.985, 0.56,
             "Enrichr Pathway Separation (FDR < 0.05):\n"
             "• KEGG 2021: μ̄ = 38 vs. σ_alea = 0 (ov = 0)\n"
@@ -1000,15 +941,11 @@ def make_figure6(out_dir: Path):
     fig.tight_layout(w_pad=2.3)
     save_fig(fig, out_dir, "Fig6_Biological_Validation_Pathways")
 
-# ==============================================================================
-# SUPPLEMENTARY FIGURE S1: 5-FOLD COLD-CELL ENSEMBLE-SIZE (K) SENSITIVITY AUDIT
-# ==============================================================================
 def make_figureS1(out_dir: Path):
     fig, axes = plt.subplots(1, 3, figsize=(16.2, 4.7), gridspec_kw={"width_ratios": [1.08, 1.08, 1.04]})
     ks = [4, 8, 16, 32]
     xk = np.arange(len(ks))
 
-    # Locked exact 5-fold Cold-Cell GDSC FP128 means & SDs (Supplementary Table S1)
     std_mse, std_mse_sd = [0.2245, 0.2213, 0.2204, 0.2227], [0.0034, 0.0037, 0.0031, 0.0037]
     dec_mse, dec_mse_sd = [0.2236, 0.2185, 0.2205, 0.2238], [0.0033, 0.0042, 0.0049, 0.0055]
     std_ma  = [0.0161, 0.0124, 0.0281, 0.0429]
@@ -1092,19 +1029,16 @@ def make_figureS1(out_dir: Path):
     fig.tight_layout(w_pad=2.0)
     save_fig(fig, out_dir, "FigS1_ColdCell_K_Sensitivity")
 
-# ==============================================================================
-# MAIN ENTRYPOINT
-# ==============================================================================
 def run_all_figures(gdsc_dir=None, ctrp_dir=None, pol_dir=None, zenodo_dir=None, out_dir=None, data_dir=None, base_out=None, colab=False):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from _paths import resolve_roots
     apply_pub_style()
     d_root, o_root = resolve_roots(data_dir, base_out, mount_colab=colab)
-    gdsc_dir   = Path(gdsc_dir)   if gdsc_dir   else (o_root / "paper1_fp128_coldcell_final")
-    ctrp_dir   = Path(ctrp_dir)   if ctrp_dir   else (o_root / "paper1_ctrpv2_coldcell_final")
-    pol_dir    = Path(pol_dir)    if pol_dir    else (gdsc_dir / "final_polish_audit")
-    zenodo_dir = Path(zenodo_dir) if zenodo_dir else (d_root / "ludrp_zenodo_data" / "ctrpv2_benchmark" / "results")
-    out_dir    = Path(out_dir)    if out_dir    else (o_root / "paper1_figures_300dpi")
+    gdsc_dir   = Path(gdsc_dir)   if gdsc_dir   else (o_root / "gdsc")
+    ctrp_dir   = Path(ctrp_dir)   if ctrp_dir   else (o_root / "ctrpv2")
+    pol_dir    = Path(pol_dir)    if pol_dir    else (o_root / "audits")
+    zenodo_dir = Path(zenodo_dir) if zenodo_dir else (d_root / "zenodo_baselines" / "ctrpv2_benchmark" / "results")
+    out_dir    = Path(out_dir)    if out_dir    else (o_root / "figures")
 
     print(f"Generating 6 Main + 1 Supplementary Figures (PDF + 300-DPI PNG) -> {out_dir}")
     make_figure1(out_dir)
@@ -1114,7 +1048,7 @@ def run_all_figures(gdsc_dir=None, ctrp_dir=None, pol_dir=None, zenodo_dir=None,
     make_figure5(gdsc_dir, ctrp_dir, out_dir)
     make_figure6(out_dir)
     make_figureS1(out_dir)
-    print(f"\n✓ ALL 7 PUBLICATION FIGURES SAVED SUCCESSFULLY TO: {out_dir}")
+    print(f"\n[ok] ALL 7 PUBLICATION FIGURES SAVED SUCCESSFULLY TO: {out_dir}")
 
 def main():
     import argparse

@@ -1,29 +1,16 @@
-# ==============================================================================
-# PAPER 1 (Conformal-TabDRP) — FINAL 5-MINUTE POLISH SCRIPT (CLOSES 100% OF AUDIT)
-# ==============================================================================
-# Runs cleanly on already-saved GDSC & CTRPv2 caches/checkpoints (ZERO TabM retraining!):
-#   PART 1 (~3s CPU) : Mondrian-5 vs. Mondrian-10 vs. Cell-Weighted CP (Dunn 2022)
-#                      on BOTH GDSC (5-fold) & CTRPv2 (5-fold) -> closes C1!
-#   PART 2 (~2m GPU) : Cold-Cell Integrated Gradients (3 baselines x 20 steps) across
-#                      ALL 5 saved GDSC Cold-Cell checkpoints (.pt) for BOTH
-#                      decoupled_joint & standard_d2:
-#                        - Cross-head gene overlap: Jaccard(mu, alea), Jaccard(mu, epi)
-#                        - Within-head FOLD-TO-FOLD IG stability (all 10 fold pairs!)
-#                          within tabm_mean, within var_head, and within sigma_epi!
-#                        - Pathway-level overlap (KEGG / Reactome via gseapy Enrichr)
-#                      -> directly closes A4 & B4!
-#   PART 3 (~3m CPU) : Strong modern GBDT baseline (LightGBM Mean + LightGBM CQR
-#                      q05/q95 + LightGBM CS-Clip & Three-Zone) on the EXACT SAME
-#                      5-fold Cold-Cell GDSC FP128 splits -> closes B2 & B3!
-# ==============================================================================
+"""Conformal granularity sweep (B in {1, 5, 10}) and 5-fold Integrated Gradients.
 
-import os, gc, re, time, json, math, random, inspect, warnings
+Evaluates cell-weighted vs. unweighted Mondrian calibration on saved GDSC and
+CTRPv2 caches, then computes 5-fold Integrated Gradients stability and Enrichr
+KEGG/Reactome pathway separation on saved GDSC checkpoints.
+"""
+
+import time, json, math, inspect, warnings
 from pathlib import Path
 from itertools import combinations
 import numpy as np
 import pandas as pd
 from scipy import stats as scipy_stats
-from sklearn.metrics import mean_squared_error, r2_score
 
 import torch
 import torch.nn as nn
@@ -43,16 +30,13 @@ _trapz = np.trapezoid if hasattr(np, "trapezoid") else np.trapz
 DEVICE = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
 DATA_ROOT, BASE_OUT_ROOT = resolve_roots()
-GDSC_OUT = BASE_OUT_ROOT / "paper1_fp128_coldcell_final"
-CTRP_OUT = BASE_OUT_ROOT / "paper1_ctrpv2_coldcell_final"
-POL_OUT  = GDSC_OUT / "final_polish_audit"
+GDSC_OUT = BASE_OUT_ROOT / "gdsc"
+CTRP_OUT = BASE_OUT_ROOT / "ctrpv2"
+POL_OUT  = BASE_OUT_ROOT / "audits"
 
 FOLDS = [0, 1, 2, 3, 4]
 MIN_LV, MAX_LV = -6.0, 4.0
 
-# ------------------------------------------------------------------------------
-# Helpers shared across Parts 1–3
-# ------------------------------------------------------------------------------
 def exact_q(scores, alpha=0.10):
     n = len(scores)
     if n == 0:
@@ -89,9 +73,6 @@ def jaccard_topk(v1, v2, k=100):
     s2 = set(np.argsort(-np.abs(v2))[:k].tolist())
     return float(len(s1 & s2) / max(len(s1 | s2), 1)), int(len(s1 & s2))
 
-# ==============================================================================
-# PART 1: Mondrian-5 vs. Mondrian-10 vs. Cell-Weighted CP (GDSC + CTRPv2)
-# ==============================================================================
 def run_part1_mondrian_5_vs_10():
     print("\n" + "="*120)
     print("PART 1: MONDRIAN-5 vs. MONDRIAN-10 vs. CELL-WEIGHTED CP (GDSC & CTRPv2, 5-FOLD MEAN ± SD)")
@@ -103,7 +84,7 @@ def run_part1_mondrian_5_vs_10():
     ]
     for ds_name, cdir, tag, models in configs:
         if not cdir.exists():
-            print(f"  ⚠ Skipping {ds_name} (cache dir not found: {cdir})")
+            print(f"  [warn] Skipping {ds_name} (cache dir not found: {cdir})")
             continue
         summary[ds_name] = {}
         for m in models:
@@ -168,9 +149,6 @@ def run_part1_mondrian_5_vs_10():
                       f"AIW={agg['AIW'][0]:.4f} | MACCD={agg['MACCD'][0]:.4f} | WorstDec={agg['WorstDec'][0]:.4f}")
     return summary
 
-# ==============================================================================
-# PART 2: Cold-Cell Integrated Gradients + Fold-to-Fold Stability + Pathway Overlap
-# ==============================================================================
 def _make_tabm_backbone(d_in, d_out, k=8, d_block=192, n_blocks=3, dropout=0.15):
     make_kwargs = dict(n_num_features=d_in, cat_cardinalities=[], d_out=d_out, num_embeddings=None, k=k, d_block=d_block, n_blocks=n_blocks)
     if "dropout" in inspect.signature(tabm.TabM.make).parameters:
@@ -202,7 +180,7 @@ def locate_gdsc_ex_data():
             Path("examples/data"),
             Path("ludrp_data/examples/data"),
             Path("ludrp_zenodo_data/examples/data"),
-            Path("TabM_DRP_Official/ludrp_zenodo_data/examples/data"),
+            
         ):
             c = root / rel
             if (c / "GDSC" / "drug_fingerprints" / "drug_name_to_demorgan_128_map.npy").exists():
@@ -324,7 +302,6 @@ def run_part2_coldcell_ig_stability():
             xd = X_drug[te_di[sub_idx]]
             X_in = torch.as_tensor(np.concatenate([xg, xd], axis=1), dtype=torch.float32, device=DEVICE)
 
-            # 3 Baselines: (1) Zero, (2) Per-feature test-batch mean, (3) Small Gaussian noise N(0, 0.25^2)
             gen = torch.Generator(device=DEVICE).manual_seed(777 + f)
             b_zero  = torch.zeros((1, d_in), device=DEVICE)
             b_mean  = X_in.mean(dim=0, keepdim=True)
@@ -339,7 +316,6 @@ def run_part2_coldcell_ig_stability():
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
-        # 1. Within-head fold-to-fold stability across all C(5,2)=10 fold pairs
         within_stab = {}
         for tgt in ("mu", "alea", "epi"):
             j100s, j50s, rhos = [], [], []
@@ -356,7 +332,6 @@ def run_part2_coldcell_ig_stability():
             print(f"  [WITHIN-{tgt:4s} 5-Fold Stability] Top-100 Jaccard={np.mean(j100s):.4f}±{np.std(j100s):.4f} | "
                   f"Top-50 Jaccard={np.mean(j50s):.4f} | Full-2089 Spearman ρ={np.mean(rhos):.4f}±{np.std(rhos):.4f}")
 
-        # 2. Cross-head dissociation (mean across 5 folds + fold-averaged consensus IG)
         mean_ig = {tgt: np.mean(fold_igs[tgt], axis=0) for tgt in ("mu", "alea", "epi")}
         cross = {}
         for a, b in (("mu", "alea"), ("mu", "epi"), ("alea", "epi")):
@@ -378,7 +353,6 @@ def run_part2_coldcell_ig_stability():
         print(f"  Top-12 Cold-Cell Genes (alea): {top100_genes['alea'][:12]}")
         print(f"  Top-12 Cold-Cell Genes (epi) : {top100_genes['epi'][:12]}")
 
-        # 3. Pathway-level overlap (KEGG & Reactome)
         pw_ov = run_pathway_enrichr_overlap(top100_genes["mu"], top100_genes["alea"], "mu", "alea")
         print(f"  [PATHWAY OVERLAP mu vs alea]: {json.dumps(pw_ov)}")
 
@@ -387,7 +361,7 @@ def run_part2_coldcell_ig_stability():
             "top20_genes": {k: v[:20] for k, v in top100_genes.items()},
             "pathway_overlap_mu_vs_alea": pw_ov,
         }
-    print(f"✓ Part 2 completed in {time.time()-t0:.1f}s")
+    print(f"[ok] Part 2 completed in {time.time()-t0:.1f}s")
     return ig_results
 
 def run_all():
@@ -397,8 +371,7 @@ def run_all():
     out_p = POL_OUT / "conformal_granularity_and_ig_summary.json"
     with open(out_p, "w") as f:
         json.dump({"part1_mondrian_5_vs_10": p1, "part2_coldcell_ig": p2}, f, indent=2)
-    print(f"\n✓ GRANULARITY & 5-FOLD IG AUDIT SAVED TO: {out_p}")
-
+    print(f"\n[ok] GRANULARITY & 5-FOLD IG AUDIT SAVED TO: {out_p}")
 
 def main():
     global DATA_ROOT, BASE_OUT_ROOT, GDSC_OUT, CTRP_OUT, POL_OUT
@@ -408,11 +381,10 @@ def main():
     ap.add_argument("--colab", action="store_true", help="Mount Google Drive when running on Colab")
     args = ap.parse_args()
     DATA_ROOT, BASE_OUT_ROOT = resolve_roots(args.data_dir, args.out_dir, mount_colab=args.colab)
-    GDSC_OUT = BASE_OUT_ROOT / "paper1_fp128_coldcell_final"
-    CTRP_OUT = BASE_OUT_ROOT / "paper1_ctrpv2_coldcell_final"
-    POL_OUT  = GDSC_OUT / "final_polish_audit"
+    GDSC_OUT = BASE_OUT_ROOT / "gdsc"
+    CTRP_OUT = BASE_OUT_ROOT / "ctrpv2"
+    POL_OUT  = BASE_OUT_ROOT / "audits"
     run_all()
-
 
 if __name__ == "__main__":
     main()

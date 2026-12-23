@@ -1,32 +1,18 @@
-# ==============================================================================
-# PAPER 1 (Conformal-TabDRP) — EXTERNAL DATASET 2: OFFICIAL 5-FOLD CTRPv2 BENCHMARK
-# ==============================================================================
-# 100% Verbatim Feature & Split Parity with PascalIversen/LUDRP (cross_dataset/ctrpv2_features.py):
-#   - Broad CCLE RNA-seq gene expression (Manica/PaccMann 2,082 genes, arcsinh + train-cell z-score)
-#   - 128-bit RDKit Morgan fingerprints (radius=2, nBits=128 -> D_in = 2,210)
-#   - Target: LN_IC50_curvecurator (train-split z-normalized per fold; zero leakage)
-#   - Exact 5-fold Leave-Cell-Line-Out split (default_rng(0) on 823 valid cells, 180,490 pairs)
-#   - Exact frozen hyperparameters transferred ZERO-RETUNING from GDSC!
-#
-# Produces 4 Publication-Grade External-Validation Tables (~10-12 min on Tesla T4):
-#   TABLE 1 — Exact 1-to-1 Fold-Aligned Comparison + Paired 5-Fold t-test vs. ALL 7 Official
-#             Zenodo CTRPv2 Baselines (GaussNNEns, RandomForest, GaussNN, QuantileNN, EDL, MCD, BR)
-#   TABLE 2 — External 7-Method 90% Conformal Interval Benchmark (Raw, Split, Lei 2018,
-#             Romano 2019 CQR, Dunn 2022 CDF-Pooling & Subsampling, Decile-Mondrian & Cell-Weighted)
-#   TABLE 3 — Conformal Selection + Three-Zone + Drug Diversity (Global q20 & Per-Drug q20(d))
-#   TABLE 4 (Panel A) — 5-Fold CTRPv2 OOD Stress-Tests (Canonical Total Variance vs. Aleatoric-Only)
-# ==============================================================================
+"""External 5-fold Cold-Cell CTRPv2 benchmark without hyperparameter retuning.
 
-import os, gc, re, sys, time, json, math, random, inspect, zipfile, warnings, subprocess
+Evaluates TabM-DRP, Decoupled-TabM, and Quantile-TabM on CCLE/CTRPv2
+(2,082 genes + 128-bit Morgan FP) alongside optional Zenodo baseline CSVs.
+"""
+
+import gc, re, sys, time, json, math, random, inspect, zipfile, warnings, subprocess
 from pathlib import Path
 import numpy as np
 import pandas as pd
 from scipy import stats as scipy_stats
-from sklearn.metrics import roc_auc_score, mean_squared_error, r2_score
+from sklearn.metrics import roc_auc_score, mean_squared_error
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 warnings.filterwarnings("ignore")
 
@@ -47,13 +33,10 @@ RDLogger.DisableLog("rdApp.*")
 _trapz = np.trapezoid if hasattr(np, "trapezoid") else np.trapz
 DEVICE = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
-# ------------------------------------------------------------------------------
-# 0. Paths & Exact Frozen Hyperparameters (Zero Retuning from GDSC!)
-# ------------------------------------------------------------------------------
 DATA_ROOT, BASE_OUT_ROOT = resolve_roots()
-ZEN_ROOT    = DATA_ROOT / "ludrp_zenodo_data"
+ZEN_ROOT    = DATA_ROOT / "zenodo_baselines"
 CTRP_RESDIR = ZEN_ROOT / "ctrpv2_benchmark" / "results"
-OUT_DIR     = BASE_OUT_ROOT / "paper1_ctrpv2_coldcell_final"
+OUT_DIR     = BASE_OUT_ROOT / "ctrpv2"
 CACHE_DIR   = OUT_DIR / "pred_cache"
 CKPT_DIR    = OUT_DIR / "model_ckpts"
 
@@ -78,7 +61,7 @@ MAX_EPOCHS       = 80
 MIN_EPOCHS       = 12
 PATIENCE         = 15
 GRAD_CLIP        = 1.0
-ES_CELL_FRAC     = 0.50         # Cell-disjoint 50/50 split of val (~41 val_es / ~41 val_cal cells)
+ES_CELL_FRAC     = 0.50
 SEED_BASE        = 42
 RESPONSE_COL     = "LN_IC50_curvecurator"
 
@@ -92,9 +75,6 @@ def seed_everything(seed=42):
 def _norm(s) -> str:
     return re.sub(r"[^a-z0-9]", "", str(s).lower())
 
-# ------------------------------------------------------------------------------
-# 1. Self-Healing CTRPv2 Downloader (DrEvalPy / Zenodo curl / Drive Cache)
-# ------------------------------------------------------------------------------
 def locate_manica_genes():
     for root in [ZEN_ROOT] + search_roots(DATA_ROOT):
         for rel in (
@@ -105,7 +85,6 @@ def locate_manica_genes():
             c = root / rel
             if c.exists():
                 return c
-    # Fallback: fetch directly from PascalIversen/LUDRP GitHub
     import urllib.request
     DATA_ROOT.mkdir(parents=True, exist_ok=True)
     dst = DATA_ROOT / "gene_list_paccmann_network_prop.txt"
@@ -128,23 +107,17 @@ def _find_ctrp_triple(root: Path):
     return None
 
 def locate_or_download_ctrpv2():
-    """
-    Locates CTRPv2 (gene_expression.csv, CTRPv2.csv, drug_smiles.csv):
-      1) Checks already-extracted folders under /content and MyDrive
-      2) Checks ALREADY-DOWNLOADED CTRPv2.zip under /content/drevalpy_data, MyDrive/drevalpy_data, etc.
-         and extracts it directly (ZERO network needed!)
-      3) Falls back to drevalpy / Zenodo curl only if no local/Drive zip exists.
-    """
+    """Locate or download CTRPv2 expression, response, and SMILES files."""
     local_root = DATA_ROOT / "drevalpy_data"
 
     # Stage 1: Already extracted
     for root in [local_root, DATA_ROOT / "CTRPv2"] + search_roots(DATA_ROOT):
         found = _find_ctrp_triple(root)
         if found is not None:
-            print(f"⚡ Found extracted CTRPv2 features: {found['resp'].parent}")
+            print(f"[cache] Found extracted CTRPv2 features: {found['resp'].parent}")
             return found
 
-    # Stage 2: Check for user-provided / existing CTRPv2.zip BEFORE any network call!
+    # Stage 2: Check for user-provided / existing CTRPv2.zip BEFORE any network call
     zip_candidates = [
         local_root / "CTRPv2.zip",
         DATA_ROOT / "CTRPv2.zip",
@@ -169,12 +142,12 @@ def locate_or_download_ctrpv2():
 
     local_root.mkdir(parents=True, exist_ok=True)
     if zip_found is not None:
-        print(f"⚡ Found existing CTRPv2 archive: {zip_found} ({zip_found.stat().st_size/1e6:.1f} MB) — extracting to {local_root}...")
+        print(f"[cache] Found existing CTRPv2 archive: {zip_found} ({zip_found.stat().st_size/1e6:.1f} MB) — extracting to {local_root}...")
         with zipfile.ZipFile(zip_found, "r") as zf:
             zf.extractall(local_root)
         found = _find_ctrp_triple(local_root)
         if found is not None:
-            print(f"✓ CTRPv2 extracted & ready: {found['resp'].parent}")
+            print(f"[ok] CTRPv2 extracted & ready: {found['resp'].parent}")
             return found
         # Helpful diagnostic if archive has different internal filenames
         all_files = [str(p.relative_to(local_root)) for p in sorted(local_root.rglob("*")) if p.is_file()]
@@ -185,16 +158,16 @@ def locate_or_download_ctrpv2():
 
     # Stage 3: Auto-download fallback only if no zip exists locally or on Drive
     zip_p = local_root / "CTRPv2.zip"
-    print("ℹ CTRPv2 raw features & CTRPv2.zip not found locally — trying drevalpy / Zenodo...")
+    print("[info] CTRPv2 raw features & CTRPv2.zip not found locally — trying drevalpy / Zenodo...")
     try:
         from drevalpy.datasets.loader import load_ctrpv2
         load_ctrpv2(path_data=str(local_root))
         found = _find_ctrp_triple(local_root)
         if found is not None:
-            print(f"✓ Downloaded CTRPv2 via drevalpy: {found['resp'].parent}")
+            print(f"[ok] Downloaded CTRPv2 via drevalpy: {found['resp'].parent}")
             return found
     except Exception as e:
-        print(f"  ⚠ drevalpy auto-loader fallback note: {e}")
+        print(f"  [warn] drevalpy auto-loader fallback note: {e}")
 
     curl_urls = [
         "https://zenodo.org/records/15090801/files/CTRPv2.zip?download=1",
@@ -222,9 +195,6 @@ def locate_or_download_ctrpv2():
     all_files = [str(p.relative_to(local_root)) for p in sorted(local_root.rglob("*")) if p.is_file()]
     raise FileNotFoundError(f"Extracted {zip_p}, files found: {all_files[:30]}")
 
-# ------------------------------------------------------------------------------
-# 2. Exact PascalIversen/LUDRP (ctrpv2_features.py) Data Builder
-# ------------------------------------------------------------------------------
 def load_ctrpv2_exact():
     t0 = time.time()
     ctrp_files = locate_or_download_ctrpv2()
@@ -245,7 +215,6 @@ def load_ctrpv2_exact():
     r["cl_n"] = r["cell_line_name"].map(_norm)
     r["dr_n"] = r["drug_name"].map(_norm)
 
-    # Exact RDKit 128-bit Morgan FP (radius=2)
     s_df = pd.read_csv(ctrp_files["smiles"])
     dcol = "drug_name" if "drug_name" in s_df.columns else s_df.columns[0]
     scol = "canonical_smiles" if "canonical_smiles" in s_df.columns else next(c for c in s_df.columns if "smiles" in c.lower())
@@ -259,7 +228,6 @@ def load_ctrpv2_exact():
         bv = AllChem.GetMorganFingerprintAsBitVect(mol, MORGAN_RADIUS, nBits=N_BITS)
         fp_map[_norm(name)] = np.frombuffer(bytes(bv.ToBitString(), "ascii"), "u1").astype(np.float32) - ord("0")
 
-    # Exact valid cell set & exact 5-fold seed-0 split from ctrpv2_features.py!
     valid_cells = sorted(set(r["cl_n"]) & set(expr.index))
     folds = [set(a) for a in np.array_split(np.random.default_rng(0).permutation(valid_cells), 5)]
 
@@ -275,13 +243,10 @@ def load_ctrpv2_exact():
 
     r["ci"] = r["cl_n"].map(c2i).astype(np.int64)
     r["di"] = r["dr_n"].map(d2i).astype(np.int64)
-    print(f"✓ CTRPv2 loaded verbatim in {time.time()-t0:.1f}s | {len(all_cells)} cells x {len(all_drugs)} drugs = {len(r):,} pairs | "
+    print(f"[ok] CTRPv2 loaded in {time.time()-t0:.1f}s | {len(all_cells)} cells x {len(all_drugs)} drugs = {len(r):,} pairs | "
           f"D_in = {len(genes)} genes + {N_BITS} FP = {len(genes) + N_BITS}")
     return r, X_expr_arcsinh, X_drug_all, all_cells, all_drugs, folds
 
-# ------------------------------------------------------------------------------
-# 3. Frozen TabM Model Families (Identical to GDSC!)
-# ------------------------------------------------------------------------------
 def _make_tabm_backbone(d_in, d_out, k=K_ENSEMBLE, d_block=D_BLOCK, n_blocks=N_BLOCKS, dropout=BACKBONE_DROPOUT):
     make_kwargs = dict(
         n_num_features=d_in, cat_cardinalities=[], d_out=d_out,
@@ -412,9 +377,6 @@ def predict_pairs(model, model_type, X_cell_t, X_drug_t, ci_np, di_np, noise_mod
         mu_b, s_ep, s_al = arr[:, 0], arr[:, 1], arr[:, 2]
         return {"mu": mu_b, "s_epi": s_ep, "s_alea": s_al, "s_tot": np.maximum(np.sqrt(s_ep**2 + s_al**2), 1e-8)}
 
-# ------------------------------------------------------------------------------
-# 4. Training Loop (Leakage-Free Cell-Disjoint val_es / val_cal)
-# ------------------------------------------------------------------------------
 def train_or_load_fold(model_type, fold, fpack, X_expr_arcsinh, X_drug_t):
     cache_path = CACHE_DIR / f"{model_type}_ctrpv2_fold{fold}_preds.npz"
     ckpt_path  = CKPT_DIR  / f"{model_type}_ctrpv2_fold{fold}_best.pt"
@@ -422,7 +384,7 @@ def train_or_load_fold(model_type, fold, fpack, X_expr_arcsinh, X_drug_t):
     if cache_path.exists():
         with np.load(cache_path) as z:
             res = {k: z[k] for k in z.files}
-        print(f"  ⚡ [{model_type:15s} | F{fold}] Loaded from cache (MSE={mean_squared_error(res['y_te'], res['mu_t']):.4f})")
+        print(f"  [cache] [{model_type:15s} | F{fold}] Loaded from cache (MSE={mean_squared_error(res['y_te'], res['mu_t']):.4f})")
         return res
 
     seed_everything(SEED_BASE + 100 * fold)
@@ -433,7 +395,6 @@ def train_or_load_fold(model_type, fold, fpack, X_expr_arcsinh, X_drug_t):
     cal_ci, cal_di, cal_y = fpack["cal_ci"], fpack["cal_di"], fpack["cal_y"]
     te_ci, te_di, te_y    = fpack["te_ci"],  fpack["te_di"],  fpack["te_y"]
 
-    # Leakage-free gene z-scoring fit strictly on train cells (matching ctrpv2_features.py!)
     tr_cell_idx = np.array(sorted(set(tr_ci.tolist())), dtype=np.int64)
     mu_e = X_expr_arcsinh[tr_cell_idx].mean(axis=0, keepdims=True)
     sd_e = X_expr_arcsinh[tr_cell_idx].std(axis=0, keepdims=True)
@@ -566,12 +527,9 @@ def train_or_load_fold(model_type, fold, fpack, X_expr_arcsinh, X_drug_t):
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     gc.collect()
-    print(f"  ✓ [{model_type:15s} | F{fold}] {n_params/1e6:.2f}M params | {train_sec:5.1f}s (ep_m={ep_m}, ep_v={ep_v}) | MSE={mean_squared_error(te_y, te_out['mu']):.4f}")
+    print(f"  [ok] [{model_type:15s} | F{fold}] {n_params/1e6:.2f}M params | {train_sec:5.1f}s (ep_m={ep_m}, ep_v={ep_v}) | MSE={mean_squared_error(te_y, te_out['mu']):.4f}")
     return pack
 
-# ------------------------------------------------------------------------------
-# 5. Exact UQ, 7-Method Conformal Intervals, Conformal Selection & OOD Metrics
-# ------------------------------------------------------------------------------
 def compute_ma(ae, sigma):
     s = np.maximum(np.asarray(sigma, np.float64), 1e-8)
     z = np.asarray(ae, np.float64) / s
@@ -771,7 +729,7 @@ def eval_ood_suite_with_conformal_cost(pack, lambdas=(0.0, 1.0)):
     ae_c = np.abs(pack["y_cal"].astype(np.float64) - pack["mu_c"].astype(np.float64))
     y_lbl = np.concatenate([np.zeros(len(s_ep_id)), np.ones(len(s_ep_id))])
 
-    # Compute TRUE recalibrated Conformal ID AIW at each lambda (absorbs global scale!)
+    # Compute TRUE recalibrated Conformal ID AIW at each lambda (absorbs global scale)
     id_aiw = {}
     for lam in lambdas:
         sc_l = np.maximum(np.sqrt(s_al_c**2 + lam * s_ep_c**2), 1e-8)
@@ -796,9 +754,6 @@ def eval_ood_suite_with_conformal_cost(pack, lambdas=(0.0, 1.0)):
         out[tag] = rec
     return out
 
-# ------------------------------------------------------------------------------
-# 6. Load ALL 7 Official Zenodo CTRPv2 Baselines (Exact Fold-by-Fold Verification)
-# ------------------------------------------------------------------------------
 def load_zenodo_ctrpv2_baselines():
     MODELS = {
         "cv_pnne_ctrpv2_z_norm": "GaussNNEns",
@@ -825,7 +780,6 @@ def load_zenodo_ctrpv2_baselines():
             y   = df["response"].to_numpy(np.float64)
             mu  = df["y_preds"].to_numpy(np.float64)
             u   = np.maximum(df["y_uncertainty"].to_numpy(np.float64), 1e-12)
-            # Handle variance vs std cleanly (select whichever minimizes MA, except QFN which outputs interval width)
             if nice == "QuantileNN":
                 sig = u / (2.0 * 1.6448536)
             else:
@@ -842,26 +796,23 @@ def load_zenodo_ctrpv2_baselines():
             out[nice] = fold_dict
     return out
 
-# ------------------------------------------------------------------------------
-# 7. Master Runner
-# ------------------------------------------------------------------------------
 def run_all():
-    assert torch.cuda.is_available(), "⚠ Switch Colab Runtime to GPU (Tesla T4) before running!"
-    print(f"✓ GPU Active: {torch.cuda.get_device_name(0)}")
+    assert torch.cuda.is_available(), "[warn] Switch Colab Runtime to GPU (Tesla T4) before running!"
+    print(f"[ok] GPU Active: {torch.cuda.get_device_name(0)}")
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     CKPT_DIR.mkdir(parents=True, exist_ok=True)
-    print(f"✓ Output & checkpoint directory: {OUT_DIR}")
+    print(f"[ok] Output & checkpoint directory: {OUT_DIR}")
 
     resp_df, X_expr_arcsinh, X_drug_all, all_cells, all_drugs, folds = load_ctrpv2_exact()
     X_drug_t = torch.as_tensor(X_drug_all, dtype=torch.float32, device=DEVICE)
     zen_baselines = load_zenodo_ctrpv2_baselines()
-    print(f"✓ Loaded {len(zen_baselines)} official Zenodo CTRPv2 5-fold baselines: {list(zen_baselines.keys())}\n")
+    print(f"[ok] Loaded {len(zen_baselines)} official Zenodo CTRPv2 5-fold baselines: {list(zen_baselines.keys())}\n")
 
     models_to_run = ["standard_d2", "decoupled_joint", "cqr_quantile"]
     all_records = []
 
     for fold in FOLDS:
-        print(f"\n{'='*94}\nCTRPv2 FOLD {fold} — Exact PascalIversen/LUDRP Cold-Cell Protocol (Zero Retuning)\n{'='*94}")
+        print(f"\n{'='*94}\nCTRPv2 FOLD {fold} (Cold-Cell, zero retuning)\n{'='*94}")
         test_cells = folds[fold]
         pool = sorted(set().union(*[f for i, f in enumerate(folds) if i != fold]))
         pool = np.random.default_rng(100 + fold).permutation(pool)
@@ -893,7 +844,6 @@ def run_all():
             "y_mu": y_mu, "y_sd": y_sd,
         }
 
-        # Audit 1-to-1 alignment against official Zenodo GaussNNEns fold CSV!
         align_msg = ""
         if "GaussNNEns" in zen_baselines:
             z_cells = zen_baselines["GaussNNEns"][fold]["cells"]
@@ -930,9 +880,6 @@ def run_all():
                   f"MSE@10%={uq['MSE@10%']:.4f} ({uq['Red@10%']:.1f}%) | AUURC={uq['AUURC']:.4f} | "
                   f"Skill={uq['RankSkill']:.4f} | MA={uq['MA']:.4f}")
 
-    # --------------------------------------------------------------------------
-    # 8. Print Complete External-Validation Tables + Exact 5-Fold Paired t-tests
-    # --------------------------------------------------------------------------
     df_all = pd.DataFrame(all_records)
     print("\n" + "="*135)
     print("TABLE 1 (CTRPv2 — 180,490 PAIRS): 1-TO-1 5-FOLD COLD-CELL COMPARISON vs. ALL 7 OFFICIAL ZENODO BASELINES")
@@ -1003,10 +950,10 @@ def run_all():
             h1, r1 = np.mean([s[otag]["HW_AUROC_lam1.0"] for s in sub]), np.mean([s[otag]["WidthRatio_lam1.0"] for s in sub])
             print(f"    {otag:8s} | AUROC_epi={a_ep:.4f} | AUROC_alea={a_al:.4f} | AleaOnly: {h0:.4f} ({r0:.2f}x) | TotalVar: {h1:.4f} ({r1:.2f}x)")
 
-    out_json = OUT_DIR / "paper1_ctrpv2_coldcell_complete_summary.json"
+    out_json = OUT_DIR / "ctrpv2_summary.json"
     with open(out_json, "w") as f:
         json.dump({"records": all_records}, f, indent=2)
-    print(f"\n✓ ALL CTRPv2 TABLES & CHECKPOINTS SAVED TO: {out_json}")
+    print(f"\n[ok] ALL CTRPv2 TABLES & CHECKPOINTS SAVED TO: {out_json}")
 
 def main():
     global DATA_ROOT, BASE_OUT_ROOT, ZEN_ROOT, CTRP_RESDIR, OUT_DIR, CACHE_DIR, CKPT_DIR
@@ -1017,9 +964,9 @@ def main():
     ap.add_argument("--colab", action="store_true", help="Mount Google Drive when running on Colab")
     args = ap.parse_args()
     DATA_ROOT, BASE_OUT_ROOT = resolve_roots(args.data_dir, args.out_dir, mount_colab=args.colab)
-    ZEN_ROOT    = DATA_ROOT / "ludrp_zenodo_data"
+    ZEN_ROOT    = DATA_ROOT / "zenodo_baselines"
     CTRP_RESDIR = Path(args.zenodo_dir).resolve() if args.zenodo_dir else (ZEN_ROOT / "ctrpv2_benchmark" / "results")
-    OUT_DIR     = BASE_OUT_ROOT / "paper1_ctrpv2_coldcell_final"
+    OUT_DIR     = BASE_OUT_ROOT / "ctrpv2"
     CACHE_DIR   = OUT_DIR / "pred_cache"
     CKPT_DIR    = OUT_DIR / "model_ckpts"
     run_all()

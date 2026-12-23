@@ -1,21 +1,10 @@
-# ==============================================================================
-# PAPER 1 (Conformal-TabDRP) — 100% COLD-CELL ENSEMBLE-SIZE (K) SENSITIVITY AUDIT
-# Exact 5-Fold Cold-Cell GDSC FP128 (2,089 genes + 128-bit FP = 2,217)
-# ==============================================================================
-# Sweeps K in {4, 8, 16, 32} at fixed d_block=192, n_blocks=3, dropout=0.15 for:
-#   1. TabM-DRP       (standard_d2)
-#   2. Decoupled-TabM (decoupled_joint)
-# Key design guarantees:
-#   - BIT-FOR-BIT identical splits, val_es/val_cal partition, seeds & scaler as
-#     Paper1_Final_FP128_ColdCell_Benchmark.py (ZERO Warm-Start, ZERO leakage!)
-#   - Automatically REUSES already-cached K=8 5-fold predictions in 0.1s!
-#   - Saves every (model, K, fold) cache on Google Drive immediately after finishing
-#   - Evaluates MSE, MSE@10%, RankSkill, MA, Cell-Weighted CP (Cov90, AIW, MACCD,
-#     WorstDec), OOD LUDRP-50 & DrugFlip-25 (AUROC_epi, AUROC_alea, WR), runtime,
-#     peak VRAM, AND exact 5-fold paired t-tests vs. K=8!
-# ==============================================================================
+"""5-fold Cold-Cell GDSC ensemble-size sensitivity sweep (K in {4, 8, 16, 32}).
 
-import os, gc, re, time, json, math, random, inspect, warnings
+Evaluates accuracy, calibration, conformal coverage, synthetic OOD detection,
+and runtime/VRAM at fixed backbone width d_block=192, n_blocks=3.
+"""
+
+import gc, re, time, json, random, inspect, warnings
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -40,12 +29,11 @@ _trapz = np.trapezoid if hasattr(np, "trapezoid") else np.trapz
 DEVICE = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
 DATA_ROOT, BASE_OUT_ROOT = resolve_roots()
-BASE_OUT  = BASE_OUT_ROOT / "paper1_fp128_coldcell_final"
+BASE_OUT  = BASE_OUT_ROOT / "gdsc"
 K8_CACHE  = BASE_OUT / "pred_cache"
-KS_OUT    = BASE_OUT / "k_sensitivity_coldcell"
+KS_OUT    = BASE_OUT_ROOT / "k_sensitivity"
 KS_CACHE  = KS_OUT / "pred_cache"
 
-# Exact Locked Constants (100% identical to Paper1_Final_FP128_ColdCell_Benchmark.py)
 FOLDS            = [0, 1, 2, 3, 4]
 KS               = [4, 8, 16, 32]
 MODELS           = ["standard_d2", "decoupled_joint"]
@@ -70,7 +58,6 @@ ES_CELL_FRAC     = 0.50
 SEED_BASE        = 42
 USE_ARCSINH      = True
 
-
 def seed_everything(seed=42):
     random.seed(seed)
     np.random.seed(seed + 1)
@@ -78,10 +65,8 @@ def seed_everything(seed=42):
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed + 3)
 
-
 def norm_cell_name(s: str) -> str:
     return re.sub(r"[^a-z0-9]", "", str(s).lower())
-
 
 def clean_cosmic_id(val) -> str:
     s = str(val).strip().replace(",", "")
@@ -90,14 +75,13 @@ def clean_cosmic_id(val) -> str:
     m = re.match(r"^(\d+)(?:\.0+)?$", s)
     return m.group(1) if m else ""
 
-
 def locate_examples_data():
     for root in search_roots(DATA_ROOT):
         for rel in (
             Path("examples/data"),
             Path("ludrp_data/examples/data"),
             Path("ludrp_zenodo_data/examples/data"),
-            Path("TabM_DRP_Official/ludrp_zenodo_data/examples/data"),
+            
         ):
             c = root / rel
             if (c / "GDSC" / "Cell_line_RMA_proc_basalExp.txt").exists():
@@ -106,7 +90,6 @@ def locate_examples_data():
             return p.parent.parent
     raise FileNotFoundError("Could not locate GDSC examples/data. Run 01_gdsc_coldcell_benchmark.py first.")
 
-
 def load_fold_dict(splits_dir: Path, fold_idx: int):
     p = splits_dir / f"drug_response_matrices_cell_lines_cold_start_z_norm_fold{fold_idx}.npy"
     if not p.exists():
@@ -114,10 +97,8 @@ def load_fold_dict(splits_dir: Path, fold_idx: int):
     raw = np.load(p, allow_pickle=True)
     return raw.item() if (isinstance(raw, np.ndarray) and raw.ndim == 0) else raw
 
-
 def get_val_df(fd: dict):
     return fd["validation"] if "validation" in fd else fd["val"]
-
 
 def load_gene_expression(ex_data: Path, ref_cells: list):
     tag = "arcsinh" if USE_ARCSINH else "raw"
@@ -126,7 +107,7 @@ def load_gene_expression(ex_data: Path, ref_cells: list):
         with np.load(aligned_cache, allow_pickle=True) as z:
             if list(z["cells"]) == ref_cells:
                 X_out = z["X_expr"].astype(np.float32)
-                print(f"⚡ Loaded cached aligned GDSC gene expression: {X_out.shape}")
+                print(f"[cache] Loaded cached aligned GDSC gene expression: {X_out.shape}")
                 return X_out
     # Fallback parse if cache not present
     gdsc_dir = ex_data / "GDSC"
@@ -180,7 +161,6 @@ def load_gene_expression(ex_data: Path, ref_cells: list):
     np.savez_compressed(aligned_cache, X_expr=X_out, cells=np.array(ref_cells), genes=np.array(ordered_genes))
     return X_out
 
-
 def load_drug_fingerprints(ex_data: Path, ref_drugs: list):
     fp_path = ex_data / "GDSC" / "drug_fingerprints" / f"drug_name_to_demorgan_{FP_BITS}_map.npy"
     fp_raw = np.load(fp_path, allow_pickle=True).item()
@@ -191,7 +171,6 @@ def load_drug_fingerprints(ex_data: Path, ref_drugs: list):
         if dname in fp_raw: X_drug[j] = np.asarray(fp_raw[dname], dtype=np.float32)
         elif dname.strip().lower() in fp_low: X_drug[j] = fp_low[dname.strip().lower()]
     return X_drug
-
 
 def extract_triplets(df_mat: pd.DataFrame, cell_to_idx: dict, drug_to_idx: dict):
     df_a = df_mat.copy()
@@ -204,10 +183,6 @@ def extract_triplets(df_mat: pd.DataFrame, cell_to_idx: dict, drug_to_idx: dict)
     y  = vals[r_local, c_local].astype(np.float32)
     return ci, di, y
 
-
-# ------------------------------------------------------------------------------
-# Exact TabM Models parameterized by K
-# ------------------------------------------------------------------------------
 def _make_tabm_backbone(d_in, d_out, k):
     make_kwargs = dict(
         n_num_features=d_in, cat_cardinalities=[], d_out=d_out,
@@ -217,7 +192,6 @@ def _make_tabm_backbone(d_in, d_out, k):
         make_kwargs["dropout"] = BACKBONE_DROPOUT
     return tabm.TabM.make(**make_kwargs)
 
-
 class StandardTabMHet(nn.Module):
     def __init__(self, d_in, k):
         super().__init__()
@@ -226,7 +200,6 @@ class StandardTabMHet(nn.Module):
     def forward(self, x):
         out = self.net(x, None)
         return out[..., 0], out[..., 1]
-
 
 class DecoupledTabMArchitecture(nn.Module):
     def __init__(self, d_in, k):
@@ -244,7 +217,6 @@ class DecoupledTabMArchitecture(nn.Module):
     def forward(self, x):
         return self.tabm_mean(x, None).squeeze(-1), self.var_head(x).squeeze(-1)
 
-
 def make_opt(model):
     bb, vh, nd = [], [], []
     for name, p in model.named_parameters():
@@ -260,10 +232,8 @@ def make_opt(model):
     if nd: groups.append({"params": nd, "weight_decay": 0.0})
     return torch.optim.AdamW(groups, lr=LR)
 
-
 def cpu_sd(m):
     return {k: v.detach().cpu().clone() for k, v in m.state_dict().items()}
-
 
 @torch.inference_mode()
 def predict_pairs(model, model_type, X_cell_t, X_drug_t, ci_np, di_np, noise_mode=None, noise_level=0.0):
@@ -307,22 +277,20 @@ def predict_pairs(model, model_type, X_cell_t, X_drug_t, ci_np, di_np, noise_mod
     s_tot = np.maximum(np.sqrt(s_ep**2 + s_al**2), 1e-8)
     return {"mu": mu_b, "s_epi": s_ep, "s_alea": s_al, "s_tot": s_tot}
 
-
 def train_or_load_fold_k(model_type, k_ens, fold, fpack, X_expr_raw, X_drug_t):
-    # Reuse ALREADY-COMPUTED K=8 exact cache from Paper1_Final_FP128_ColdCell_Benchmark.py!
     if k_ens == 8:
         p8 = K8_CACHE / f"{model_type}_fp{FP_BITS}_fold{fold}_preds.npz"
         if p8.exists():
             with np.load(p8) as z:
                 res = {k: z[k] for k in z.files}
-            print(f"  ⚡ [{model_type:15s} | K={k_ens:2d} | F{fold}] Reused locked K=8 cache (MSE={mean_squared_error(res['y_te'], res['mu_t']):.4f})")
+            print(f"  [cache] [{model_type:15s} | K={k_ens:2d} | F{fold}] Reused locked K=8 cache (MSE={mean_squared_error(res['y_te'], res['mu_t']):.4f})")
             return res
 
     cache_path = KS_CACHE / f"{model_type}_K{k_ens}_fp{FP_BITS}_fold{fold}_preds.npz"
     if cache_path.exists():
         with np.load(cache_path) as z:
             res = {k: z[k] for k in z.files}
-        print(f"  ⚡ [{model_type:15s} | K={k_ens:2d} | F{fold}] Loaded K-sweep cache (MSE={mean_squared_error(res['y_te'], res['mu_t']):.4f})")
+        print(f"  [cache] [{model_type:15s} | K={k_ens:2d} | F{fold}] Loaded K-sweep cache (MSE={mean_squared_error(res['y_te'], res['mu_t']):.4f})")
         return res
 
     seed_everything(SEED_BASE + 100 * fold)
@@ -424,17 +392,13 @@ def train_or_load_fold_k(model_type, k_ens, fold, fpack, X_expr_raw, X_drug_t):
         "peak_mb": np.array([peak_mb], dtype=np.float64),
     }
     np.savez_compressed(cache_path, **pack)
-    print(f"  ✓ [{model_type:15s} | K={k_ens:2d} | F{fold}] {n_params/1e6:.2f}M | {train_sec:5.1f}s | VRAM={peak_mb:5.0f}MB (ep_m={ep_m}, ep_v={ep_v}) | MSE={mean_squared_error(te_y, te_out['mu']):.4f}")
+    print(f"  [ok] [{model_type:15s} | K={k_ens:2d} | F{fold}] {n_params/1e6:.2f}M | {train_sec:5.1f}s | VRAM={peak_mb:5.0f}MB (ep_m={ep_m}, ep_v={ep_v}) | MSE={mean_squared_error(te_y, te_out['mu']):.4f}")
     del model, opt, sched, X_cell_t
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     gc.collect()
     return pack
 
-
-# ------------------------------------------------------------------------------
-# Exact Metrics (Accuracy, Selective Risk, Cell-Weighted CP, OOD)
-# ------------------------------------------------------------------------------
 def compute_ma(ae, sigma):
     s = np.maximum(np.asarray(sigma, np.float64), 1e-8)
     z = np.asarray(ae, np.float64) / s
@@ -442,14 +406,12 @@ def compute_ma(ae, sigma):
     emp = np.array([0.0 if q == 0 else (1.0 if q == 1 else np.mean(z <= scipy_stats.norm.ppf((1 + q) / 2))) for q in qs])
     return float(_trapz(np.abs(emp - qs), qs))
 
-
 def weighted_quantile(values, weights, q):
     idx = np.argsort(values)
     v, w = values[idx], weights[idx]
     cw = np.cumsum(w) / np.sum(w)
     pos = np.searchsorted(cw, q, side="left")
     return float(v[min(pos, len(v) - 1)])
-
 
 def eval_fold_pack(pack):
     y   = pack["y_te"].astype(np.float64)
@@ -485,7 +447,6 @@ def eval_fold_pack(pack):
     bc    = [float(cov[tb == b].mean()) for b in range(nb) if (tb == b).any()]
     ccov  = [float(cov[te_ci == c].mean()) for c in np.unique(te_ci)]
 
-    # OOD LUDRP-50 & DrugFlip-25
     ep_id, al_id = pack["epi_t"].astype(np.float64), pack["alea_t"].astype(np.float64)
     tot_id = np.sqrt(ep_id**2 + al_id**2)
     lbl = np.concatenate([np.zeros(n), np.ones(n)])
@@ -509,10 +470,9 @@ def eval_fold_pack(pack):
         **ood,
     }
 
-
 def run_all():
-    assert torch.cuda.is_available(), "⚠ Switch Colab Runtime to GPU (Tesla T4) before running!"
-    print(f"✓ GPU Active: {torch.cuda.get_device_name(0)}")
+    assert torch.cuda.is_available(), "[warn] Switch Colab Runtime to GPU (Tesla T4) before running!"
+    print(f"[ok] GPU Active: {torch.cuda.get_device_name(0)}")
     ex_data = locate_examples_data()
     splits_dir = ex_data / "experiments" / "5_fold_cross_validation" / "splits" / "response_matrices"
 
@@ -585,11 +545,10 @@ def run_all():
                 parts.append(f"{col}: Δ={diff.mean():+.4f} (p={pval:.4f})")
             print(f"  K={k_ens:2d} vs K=8 | " + " | ".join(parts))
 
-    out_json = KS_OUT / "coldcell_k_sensitivity_summary.json"
+    out_json = KS_OUT / "k_sensitivity_summary.json"
     with open(out_json, "w") as f:
         json.dump(summary, f, indent=2)
-    print(f"\n✓ COMPLETE 5-FOLD COLD-CELL K-SENSITIVITY SAVED TO: {out_json}")
-
+    print(f"\n[ok] COMPLETE 5-FOLD COLD-CELL K-SENSITIVITY SAVED TO: {out_json}")
 
 def main():
     global DATA_ROOT, BASE_OUT_ROOT, BASE_OUT, K8_CACHE, KS_OUT, KS_CACHE
@@ -599,9 +558,9 @@ def main():
     ap.add_argument("--colab", action="store_true", help="Mount Google Drive when running on Colab")
     args = ap.parse_args()
     DATA_ROOT, BASE_OUT_ROOT = resolve_roots(args.data_dir, args.out_dir, mount_colab=args.colab)
-    BASE_OUT  = BASE_OUT_ROOT / "paper1_fp128_coldcell_final"
+    BASE_OUT  = BASE_OUT_ROOT / "gdsc"
     K8_CACHE  = BASE_OUT / "pred_cache"
-    KS_OUT    = BASE_OUT / "k_sensitivity_coldcell"
+    KS_OUT    = BASE_OUT_ROOT / "k_sensitivity"
     KS_CACHE  = KS_OUT / "pred_cache"
     for _d in (BASE_OUT, KS_OUT, KS_CACHE):
         _d.mkdir(parents=True, exist_ok=True)
