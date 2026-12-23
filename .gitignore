@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Raw pharmacogenomic datasets (download from Zenodo per README.md)
+data/
+*.zip
+*.tar.gz
+
+# Model checkpoints, prediction caches, and generated figures
+outputs/
+*.pt
+*.pth
+*.npz
+*.csv.gz
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.ipynb_checkpoints/
