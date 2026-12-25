@@ -40,7 +40,7 @@ MODELS           = ["standard_d2", "decoupled_joint"]
 FP_BITS          = 128
 D_BLOCK          = 192
 N_BLOCKS         = 3
-BACKBONE_DROPOUT = 0.15
+BACKBONE_DROPOUT = 0.10
 VAR_HID          = 64
 VAR_IN_DROPOUT   = 0.20
 VAR_HID_DROPOUT  = 0.30
@@ -187,9 +187,8 @@ def _make_tabm_backbone(d_in, d_out, k):
     make_kwargs = dict(
         n_num_features=d_in, cat_cardinalities=[], d_out=d_out,
         num_embeddings=None, k=k, d_block=D_BLOCK, n_blocks=N_BLOCKS,
+        dropout=BACKBONE_DROPOUT,
     )
-    if "dropout" in inspect.signature(tabm.TabM.make).parameters:
-        make_kwargs["dropout"] = BACKBONE_DROPOUT
     return tabm.TabM.make(**make_kwargs)
 
 class StandardTabMHet(nn.Module):

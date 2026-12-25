@@ -44,7 +44,7 @@ RESPONSE_COL    = "LN_IC50_curvecurator"
 K_ENS           = 8
 D_BLOCK         = 192
 N_BLOCKS        = 3
-DROPOUT         = 0.15
+DROPOUT         = 0.10
 VAR_HID         = 64
 VAR_IN_DROPOUT  = 0.20
 VAR_HID_DROPOUT = 0.30
@@ -260,9 +260,8 @@ def _make_tabm_backbone(d_in, d_out, k=K_ENS, d_block=D_BLOCK, n_blocks=N_BLOCKS
     make_kwargs = dict(
         n_num_features=d_in, d_out=d_out,
         num_embeddings=None, k=k, d_block=d_block, n_blocks=n_blocks,
+        dropout=dropout,
     )
-    if "dropout" in inspect.signature(tabm.TabM.make).parameters:
-        make_kwargs["dropout"] = dropout
     return tabm.TabM.make(**make_kwargs)
 
 class StandardTabMHet(nn.Module):

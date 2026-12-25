@@ -149,10 +149,12 @@ def run_part1_mondrian_5_vs_10():
                       f"AIW={agg['AIW'][0]:.4f} | MACCD={agg['MACCD'][0]:.4f} | WorstDec={agg['WorstDec'][0]:.4f}")
     return summary
 
-def _make_tabm_backbone(d_in, d_out, k=8, d_block=192, n_blocks=3, dropout=0.15):
-    make_kwargs = dict(n_num_features=d_in, cat_cardinalities=[], d_out=d_out, num_embeddings=None, k=k, d_block=d_block, n_blocks=n_blocks)
-    if "dropout" in inspect.signature(tabm.TabM.make).parameters:
-        make_kwargs["dropout"] = dropout
+def _make_tabm_backbone(d_in, d_out, k=8, d_block=192, n_blocks=3, dropout=0.10):
+    make_kwargs = dict(
+        n_num_features=d_in, cat_cardinalities=[], d_out=d_out,
+        num_embeddings=None, k=k, d_block=d_block, n_blocks=n_blocks,
+        dropout=dropout,
+    )
     return tabm.TabM.make(**make_kwargs)
 
 class DecoupledTabMArchitecture(nn.Module):

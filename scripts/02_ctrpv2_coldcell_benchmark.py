@@ -46,7 +46,7 @@ MORGAN_RADIUS    = 2
 D_BLOCK          = 192
 N_BLOCKS         = 3
 K_ENSEMBLE       = 8
-BACKBONE_DROPOUT = 0.15
+BACKBONE_DROPOUT = 0.10
 VAR_HID          = 64
 VAR_IN_DROPOUT   = 0.20
 VAR_HID_DROPOUT  = 0.30
@@ -251,9 +251,8 @@ def _make_tabm_backbone(d_in, d_out, k=K_ENSEMBLE, d_block=D_BLOCK, n_blocks=N_B
     make_kwargs = dict(
         n_num_features=d_in, cat_cardinalities=[], d_out=d_out,
         num_embeddings=None, k=k, d_block=d_block, n_blocks=n_blocks,
+        dropout=dropout,
     )
-    if "dropout" in inspect.signature(tabm.TabM.make).parameters:
-        make_kwargs["dropout"] = dropout
     return tabm.TabM.make(**make_kwargs)
 
 class DecoupledTabMArchitecture(nn.Module):
@@ -287,7 +286,7 @@ class QuantileTabM(nn.Module):
         self.net = _make_tabm_backbone(d_in, d_out=3)
 
     def forward(self, x):
-        return self.net(x, None).mean(dim=1)
+        return self.net(x, None)
 
 def make_opt(model):
     bb, vh, nd = [], [], []
@@ -313,9 +312,15 @@ def cpu_sd(m):
 
 def pinball_loss(preds, y, quantiles=(0.05, 0.50, 0.95)):
     losses = []
-    for j, q in enumerate(quantiles):
-        e = y - preds[:, j]
-        losses.append(torch.maximum(q * e, (q - 1.0) * e).mean())
+    if preds.ndim == 3:
+        y_t = y.unsqueeze(1)
+        for j, q in enumerate(quantiles):
+            e = y_t - preds[:, :, j]
+            losses.append(torch.maximum(q * e, (q - 1.0) * e).mean())
+    else:
+        for j, q in enumerate(quantiles):
+            e = y - preds[:, j]
+            losses.append(torch.maximum(q * e, (q - 1.0) * e).mean())
     return sum(losses) / len(losses)
 
 @torch.inference_mode()
@@ -349,7 +354,7 @@ def predict_pairs(model, model_type, X_cell_t, X_drug_t, ci_np, di_np, noise_mod
             xb = torch.cat([xg, xd], dim=1)
 
         if model_type == "cqr_quantile":
-            outs.append(model(xb).float().cpu().numpy())
+            outs.append(model(xb).mean(dim=1).float().cpu().numpy())
         elif model_type == "standard_d2":
             mu_k, lv_k = model(xb)
             lv_c = torch.clamp(lv_k, MIN_LV, MAX_LV)
@@ -780,11 +785,13 @@ def load_zenodo_ctrpv2_baselines():
             y   = df["response"].to_numpy(np.float64)
             mu  = df["y_preds"].to_numpy(np.float64)
             u   = np.maximum(df["y_uncertainty"].to_numpy(np.float64), 1e-12)
+            # Fixed a priori official LUDRP uncertainty scale (zero test-set selection)
             if nice == "QuantileNN":
                 sig = u / (2.0 * 1.6448536)
-            else:
-                ma_raw, ma_sqrt = compute_ma(np.abs(y - mu), u), compute_ma(np.abs(y - mu), np.sqrt(u))
-                sig = np.sqrt(u) if ma_sqrt < ma_raw else u
+            elif nice in ("GaussNNEns", "GaussNN", "RandomForest", "EvidentialDL"):
+                sig = np.sqrt(u)
+            else:  # MCDropout, BayesianRidge store predictive SD directly
+                sig = u
             met = compute_uq_from_arrays(y, mu, sig, df["drugs"].values)
             fold_dict[f] = {
                 "metrics": met,

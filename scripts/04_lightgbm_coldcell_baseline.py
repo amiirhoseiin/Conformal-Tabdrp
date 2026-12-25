@@ -150,6 +150,7 @@ def run_lgbm_resume():
                 dtrain, num_boost_round=400, valid_sets=[dval],
                 callbacks=[lgb.early_stopping(25, verbose=False)],
             )
+            qlo_e = predict_chunked(b_lo, X_ef, X_drug, es_ci,  es_di)
             qlo_c = predict_chunked(b_lo, X_ef, X_drug, cal_ci, cal_di)
             qlo_t = predict_chunked(b_lo, X_ef, X_drug, te_ci,  te_di)
             del b_lo; gc.collect()
@@ -159,6 +160,7 @@ def run_lgbm_resume():
                 dtrain, num_boost_round=400, valid_sets=[dval],
                 callbacks=[lgb.early_stopping(25, verbose=False)],
             )
+            qhi_e = predict_chunked(b_hi, X_ef, X_drug, es_ci,  es_di)
             qhi_c = predict_chunked(b_hi, X_ef, X_drug, cal_ci, cal_di)
             qhi_t = predict_chunked(b_hi, X_ef, X_drug, te_ci,  te_di)
             del b_hi, dtrain, dval, X_ef; gc.collect()
@@ -166,8 +168,10 @@ def run_lgbm_resume():
             sec = time.time() - t0
             p_lgb = dict(
                 mu_c=mu_c, mu_t=mu_t,
+                qlo_e=np.minimum(qlo_e, qhi_e), qhi_e=np.maximum(qlo_e, qhi_e),
                 qlo_c=np.minimum(qlo_c, qhi_c), qhi_c=np.maximum(qlo_c, qhi_c),
                 qlo_t=np.minimum(qlo_t, qhi_t), qhi_t=np.maximum(qlo_t, qhi_t),
+                te_ci=te_ci, te_di=te_di, y_te=te_y,
                 train_sec=np.array([sec], dtype=np.float64),
             )
             np.savez_compressed(cache_p, **p_lgb)
